@@ -1,0 +1,568 @@
+"""Mechanical linter/validator enforcing all structural, metadata, TOC, and translation invariants."""
+
+from __future__ import annotations
+
+import posixpath
+import re
+import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from .epub_io import DC_NS, locate_opf
+from .naming import is_valid_bcp47, normalize_language
+from .types import LanguageSpec, LintIssue, LintReport, OutputMode
+
+_FORBIDDEN_ARCHIVE_EXTS = {".py", ".txt", ".md", ".log"}
+_FORBIDDEN_ARCHIVE_PARTS = {"_translation_work", "_translated", "_staging", "__pycache__"}
+_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_LATIN_WORD_RE = re.compile(r"[A-Za-z]{3,}")
+_UTC_ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+
+def _local(tag: str) -> str:
+    return tag.split("}", 1)[-1]
+
+
+def _collect_text(elem: ET.Element) -> str:
+    return "".join(elem.itertext()).strip()
+
+
+def _extract_code_blocks(root: ET.Element) -> List[str]:
+    blocks: List[str] = []
+    for elem in root.iter():
+        tag = _local(elem.tag).lower()
+        if tag in ("pre", "code"):
+            blocks.append("".join(elem.itertext()))
+    return blocks
+
+
+def _extract_attrs(root: ET.Element, attr_name: str) -> List[str]:
+    vals: List[str] = []
+    for elem in root.iter():
+        if attr_name in elem.attrib:
+            vals.append(elem.attrib[attr_name])
+    return vals
+
+
+def lint_xhtml_pair(
+    orig_path: Path,
+    trans_path: Path,
+    rel_name: str,
+    lang_spec: LanguageSpec,
+    mode: OutputMode,
+) -> Tuple[List[LintIssue], List[LintIssue]]:
+    errors: List[LintIssue] = []
+    warnings: List[LintIssue] = []
+
+    raw = trans_path.read_text(encoding="utf-8", errors="replace")
+    if "</html>" not in raw.lower():
+        errors.append(
+            LintIssue("error", "XHTML_TRUNCATED", rel_name, "Missing closing </html> tag.")
+        )
+
+    try:
+        trans_root = ET.fromstring(raw)
+    except ET.ParseError as exc:
+        errors.append(
+            LintIssue("error", "XHTML_INVALID_XML", rel_name, f"Malformed XML: {exc}")
+        )
+        return errors, warnings
+
+    try:
+        orig_root = ET.fromstring(orig_path.read_text(encoding="utf-8", errors="replace"))
+    except ET.ParseError:
+        orig_root = None
+
+    # 1. Check <html lang / xml:lang>
+    html_lang = trans_root.attrib.get("lang", "")
+    xml_lang = trans_root.attrib.get("{http://www.w3.org/XML/1998/namespace}lang", "")
+    expected_prefix = lang_spec.short_code.lower()
+    if html_lang and not html_lang.lower().startswith(expected_prefix):
+        errors.append(
+            LintIssue(
+                "error",
+                "XHTML_LANG_MISMATCH",
+                rel_name,
+                f"<html lang={html_lang!r}> does not match target language {lang_spec.bcp47!r}.",
+            )
+        )
+    if xml_lang and not xml_lang.lower().startswith(expected_prefix):
+        errors.append(
+            LintIssue(
+                "error",
+                "XHTML_XMLLANG_MISMATCH",
+                rel_name,
+                f"<html xml:lang={xml_lang!r}> does not match target language {lang_spec.bcp47!r}.",
+            )
+        )
+
+    if orig_root is not None:
+        # 2. Check <pre>/<code> preservation
+        orig_code = _extract_code_blocks(orig_root)
+        trans_code = _extract_code_blocks(trans_root)
+        if orig_code and orig_code != trans_code:
+            # In bilingual mode, code blocks should still appear verbatim (possibly duplicated or once)
+            if not all(c in trans_code for c in orig_code):
+                errors.append(
+                    LintIssue(
+                        "error",
+                        "CODE_BLOCK_MODIFIED",
+                        rel_name,
+                        "Content inside <code> or <pre> was altered during translation.",
+                    )
+                )
+
+        # 3. Check src & href attribute preservation
+        for attr in ("src", "href"):
+            orig_vals = set(_extract_attrs(orig_root, attr))
+            trans_vals = set(_extract_attrs(trans_root, attr))
+            missing = orig_vals - trans_vals
+            if missing:
+                errors.append(
+                    LintIssue(
+                        "error",
+                        f"ATTR_{attr.upper()}_MODIFIED",
+                        rel_name,
+                        f"Original {attr} attribute value(s) missing/modified: {sorted(missing)[:5]}",
+                    )
+                )
+
+    # 4. Bilingual mode check: at least one .translated block if body has text paragraphs
+    body = None
+    for elem in trans_root.iter():
+        if _local(elem.tag).lower() == "body":
+            body = elem
+            break
+    if body is not None:
+        paragraphs = [
+            _collect_text(e)
+            for e in body.iter()
+            if _local(e.tag).lower() in ("p", "h1", "h2", "h3", "h4", "li", "blockquote")
+            and len(_collect_text(e)) >= 15
+        ]
+        if mode == OutputMode.BILINGUAL and paragraphs:
+            translated_els = [
+                e
+                for e in body.iter()
+                if "translated" in e.attrib.get("class", "").split()
+            ]
+            if not translated_els:
+                errors.append(
+                    LintIssue(
+                        "error",
+                        "BILINGUAL_MISSING_CLASS",
+                        rel_name,
+                        'Bilingual mode requires translated blocks with class="translated".',
+                    )
+                )
+
+        # 5. Completeness check for CJK target languages
+        if lang_spec.short_code in ("zh", "ja", "ko") and paragraphs:
+            cjk_paras = sum(1 for p in paragraphs if _CJK_RE.search(p))
+            if cjk_paras == 0:
+                errors.append(
+                    LintIssue(
+                        "error",
+                        "UNTRANSLATED_CHAPTER",
+                        rel_name,
+                        f"No {lang_spec.bcp47} text found in body paragraphs.",
+                    )
+                )
+            elif mode == OutputMode.PURE:
+                untranslated = [
+                    p
+                    for p in paragraphs
+                    if not _CJK_RE.search(p) and len(_LATIN_WORD_RE.findall(p)) >= 8
+                ]
+                if untranslated:
+                    errors.append(
+                        LintIssue(
+                            "error",
+                            "PARTIAL_UNTRANSLATED_PARAGRAPHS",
+                            rel_name,
+                            f"{len(untranslated)} paragraph(s) still appear untranslated in pure mode.",
+                        )
+                    )
+
+    return errors, warnings
+
+
+def lint_opf(
+    orig_opf: Path,
+    trans_opf: Path,
+    lang_spec: LanguageSpec,
+    mode: OutputMode,
+) -> Tuple[List[LintIssue], List[LintIssue]]:
+    errors: List[LintIssue] = []
+    warnings: List[LintIssue] = []
+    rel = trans_opf.name
+
+    try:
+        orig_root = ET.parse(orig_opf).getroot()
+        trans_root = ET.parse(trans_opf).getroot()
+    except ET.ParseError as exc:
+        errors.append(LintIssue("error", "OPF_INVALID_XML", rel, f"Malformed OPF XML: {exc}"))
+        return errors, warnings
+
+    # 1. dc:language must be valid BCP-47 matching target
+    trans_langs = [(e.text or "").strip() for e in trans_root.iter(f"{{{DC_NS}}}language")]
+    if not trans_langs or not is_valid_bcp47(trans_langs[0]):
+        errors.append(
+            LintIssue(
+                "error",
+                "OPF_INVALID_LANGUAGE",
+                rel,
+                f"<dc:language> must be a valid BCP-47 code, got {trans_langs!r}.",
+            )
+        )
+    elif not trans_langs[0].lower().startswith(lang_spec.short_code.lower()):
+        errors.append(
+            LintIssue(
+                "error",
+                "OPF_WRONG_LANGUAGE",
+                rel,
+                f"<dc:language> is {trans_langs[0]!r}, expected {lang_spec.bcp47!r}.",
+            )
+        )
+
+    # 2. dc:title format: 译名（中译版） or 译名（双语对照版）
+    expected_edition = (
+        lang_spec.bilingual_edition_label
+        if mode == OutputMode.BILINGUAL
+        else lang_spec.pure_edition_label
+    )
+    expected_suffix = f"（{expected_edition}）"
+    trans_titles = [(e.text or "").strip() for e in trans_root.iter(f"{{{DC_NS}}}title")]
+    if not trans_titles or not trans_titles[0].endswith(expected_suffix):
+        errors.append(
+            LintIssue(
+                "error",
+                "OPF_TITLE_FORMAT",
+                rel,
+                f"Main <dc:title> must end with {expected_suffix!r}, got {trans_titles[:1]!r}.",
+            )
+        )
+
+    # 3. dc:creator must NOT be translated or altered
+    orig_creators = [
+        ((e.text or "").strip(), dict(e.attrib))
+        for e in orig_root.iter(f"{{{DC_NS}}}creator")
+    ]
+    trans_creators = [
+        ((e.text or "").strip(), dict(e.attrib))
+        for e in trans_root.iter(f"{{{DC_NS}}}creator")
+    ]
+    if orig_creators != trans_creators:
+        errors.append(
+            LintIssue(
+                "error",
+                "OPF_CREATOR_MODIFIED",
+                rel,
+                f"<dc:creator> must remain unchanged. Expected {orig_creators!r}, got {trans_creators!r}.",
+            )
+        )
+
+    # 4. dc:identifier must append -<lang> or -<lang>-bilingual without altering id attr
+    expected_id_suffix = (
+        f"-{lang_spec.short_code}-bilingual"
+        if mode == OutputMode.BILINGUAL
+        else f"-{lang_spec.short_code}"
+    )
+    orig_ids = [
+        ((e.text or "").strip(), e.attrib.get("id"))
+        for e in orig_root.iter(f"{{{DC_NS}}}identifier")
+    ]
+    trans_ids = [
+        ((e.text or "").strip(), e.attrib.get("id"))
+        for e in trans_root.iter(f"{{{DC_NS}}}identifier")
+    ]
+    for (o_val, o_attr), (t_val, t_attr) in zip(orig_ids, trans_ids):
+        if o_attr != t_attr:
+            errors.append(
+                LintIssue(
+                    "error",
+                    "OPF_IDENTIFIER_ATTR_CHANGED",
+                    rel,
+                    f"<dc:identifier> id attribute changed from {o_attr!r} to {t_attr!r}.",
+                )
+            )
+        if not t_val.endswith(expected_id_suffix):
+            errors.append(
+                LintIssue(
+                    "error",
+                    "OPF_IDENTIFIER_SUFFIX",
+                    rel,
+                    f"<dc:identifier> must end with {expected_id_suffix!r}, got {t_val!r}.",
+                )
+            )
+
+    # 5. dc:description: if originally present, must retain both translated and original text
+    orig_descs = [(e.text or "").strip() for e in orig_root.iter(f"{{{DC_NS}}}description")]
+    trans_descs = [(e.text or "").strip() for e in trans_root.iter(f"{{{DC_NS}}}description")]
+    if orig_descs and orig_descs[0]:
+        if not trans_descs or orig_descs[0] not in trans_descs[0]:
+            errors.append(
+                LintIssue(
+                    "error",
+                    "OPF_DESCRIPTION_MISSING_ORIGINAL",
+                    rel,
+                    "<dc:description> must retain the original foreign-language text alongside the translation.",
+                )
+            )
+        elif trans_descs[0] == orig_descs[0]:
+            errors.append(
+                LintIssue(
+                    "error",
+                    "OPF_DESCRIPTION_UNTRANSLATED",
+                    rel,
+                    "<dc:description> was not translated.",
+                )
+            )
+
+    # 6. dcterms:modified format if present
+    for meta in trans_root.iter():
+        if _local(meta.tag) == "meta" and meta.attrib.get("property") == "dcterms:modified":
+            val = (meta.text or "").strip()
+            if not _UTC_ISO_RE.match(val):
+                errors.append(
+                    LintIssue(
+                        "error",
+                        "OPF_MODIFIED_FORMAT",
+                        rel,
+                        f"dcterms:modified must be UTC YYYY-MM-DDTHH:MM:SSZ, got {val!r}.",
+                    )
+                )
+
+    return errors, warnings
+
+
+def lint_toc_ncx(
+    orig_ncx: Path, trans_ncx: Path, lang_spec: LanguageSpec
+) -> Tuple[List[LintIssue], List[LintIssue]]:
+    errors: List[LintIssue] = []
+    warnings: List[LintIssue] = []
+    rel = trans_ncx.name
+
+    try:
+        orig_root = ET.parse(orig_ncx).getroot()
+        trans_root = ET.parse(trans_ncx).getroot()
+    except ET.ParseError as exc:
+        errors.append(LintIssue("error", "NCX_INVALID_XML", rel, f"Malformed NCX XML: {exc}"))
+        return errors, warnings
+
+    orig_srcs = [e.attrib.get("src") for e in orig_root.iter() if _local(e.tag) == "content"]
+    trans_srcs = [e.attrib.get("src") for e in trans_root.iter() if _local(e.tag) == "content"]
+    if orig_srcs != trans_srcs:
+        errors.append(
+            LintIssue("error", "NCX_SRC_MODIFIED", rel, "<content src> attributes were modified.")
+        )
+
+    orig_labels = [
+        _collect_text(e) for e in orig_root.iter() if _local(e.tag) == "text"
+    ]
+    trans_labels = [
+        _collect_text(e) for e in trans_root.iter() if _local(e.tag) == "text"
+    ]
+    # Check TOC does NOT concatenate original + translation (pure translated only!)
+    for orig_lbl, trans_lbl in zip(orig_labels, trans_labels):
+        if (
+            len(orig_lbl) >= 6
+            and orig_lbl in trans_lbl
+            and orig_lbl != trans_lbl
+            and lang_spec.short_code in ("zh", "ja", "ko")
+            and _CJK_RE.search(trans_lbl)
+        ):
+            errors.append(
+                LintIssue(
+                    "error",
+                    "TOC_BILINGUAL_CONCAT",
+                    rel,
+                    f"TOC entry must be translation-only, not concatenated with original: {trans_lbl!r}",
+                )
+            )
+    return errors, warnings
+
+
+def lint_toc_xhtml(
+    orig_toc: Path, trans_toc: Path, lang_spec: LanguageSpec
+) -> Tuple[List[LintIssue], List[LintIssue]]:
+    errors: List[LintIssue] = []
+    warnings: List[LintIssue] = []
+    rel = trans_toc.name
+
+    try:
+        orig_root = ET.parse(orig_toc).getroot()
+        trans_root = ET.parse(trans_toc).getroot()
+    except ET.ParseError as exc:
+        errors.append(LintIssue("error", "TOC_INVALID_XML", rel, f"Malformed TOC XHTML: {exc}"))
+        return errors, warnings
+
+    orig_hrefs = _extract_attrs(orig_root, "href")
+    trans_hrefs = _extract_attrs(trans_root, "href")
+    if orig_hrefs != trans_hrefs:
+        errors.append(
+            LintIssue("error", "TOC_HREF_MODIFIED", rel, "TOC href attributes were modified.")
+        )
+
+    def _nav_texts(root: ET.Element, nav_type: str) -> List[str]:
+        out: List[str] = []
+        for elem in root.iter():
+            if _local(elem.tag) == "nav":
+                etype = elem.attrib.get("{http://www.idpf.org/2007/ops}type", "")
+                if etype == nav_type:
+                    for a in elem.iter():
+                        if _local(a.tag) == "a":
+                            out.append(_collect_text(a))
+        return out
+
+    # page-list must remain untouched
+    if _nav_texts(orig_root, "page-list") != _nav_texts(trans_root, "page-list"):
+        errors.append(
+            LintIssue(
+                "error",
+                "TOC_PAGELIST_MODIFIED",
+                rel,
+                '<nav epub:type="page-list"> entries must not be translated.',
+            )
+        )
+
+    # toc entries must not concatenate original English + translation
+    for o_txt, t_txt in zip(_nav_texts(orig_root, "toc"), _nav_texts(trans_root, "toc")):
+        if (
+            len(o_txt) >= 6
+            and o_txt in t_txt
+            and o_txt != t_txt
+            and lang_spec.short_code in ("zh", "ja", "ko")
+            and _CJK_RE.search(t_txt)
+        ):
+            errors.append(
+                LintIssue(
+                    "error",
+                    "TOC_BILINGUAL_CONCAT",
+                    rel,
+                    f"TOC nav entry must be translation-only, not concatenated: {t_txt!r}",
+                )
+            )
+
+    return errors, warnings
+
+
+def lint_epub(
+    source_epub: Path,
+    output_epub: Path,
+    target_lang: str,
+    mode: OutputMode,
+) -> LintReport:
+    """Run all mechanical checks on a packaged ePub against its source ePub."""
+    lang_spec = normalize_language(target_lang)
+    errors: List[LintIssue] = []
+    warnings: List[LintIssue] = []
+
+    if not output_epub.is_file() or output_epub.stat().st_size == 0:
+        errors.append(
+            LintIssue("error", "EPUB_MISSING_OR_EMPTY", str(output_epub), "Output ePub is missing or 0 bytes.")
+        )
+        return LintReport(ok=False, target=str(output_epub), errors=errors, warnings=warnings)
+
+    # 1. ZIP container invariants
+    try:
+        with zipfile.ZipFile(output_epub, "r") as zf:
+            infos = zf.infolist()
+            if not infos or infos[0].filename != "mimetype":
+                errors.append(
+                    LintIssue("error", "ZIP_MIMETYPE_NOT_FIRST", output_epub.name, "mimetype must be the first ZIP entry.")
+                )
+            elif infos[0].compress_type != zipfile.ZIP_STORED:
+                errors.append(
+                    LintIssue("error", "ZIP_MIMETYPE_COMPRESSED", output_epub.name, "mimetype must be uncompressed (ZIP_STORED).")
+                )
+
+            for info in infos:
+                parts = set(Path(info.filename).parts)
+                if parts & _FORBIDDEN_ARCHIVE_PARTS:
+                    errors.append(
+                        LintIssue("error", "ZIP_LEAKED_WORKDIR", info.filename, "Work directory leaked into ePub archive.")
+                    )
+                if Path(info.filename).suffix.lower() in _FORBIDDEN_ARCHIVE_EXTS:
+                    errors.append(
+                        LintIssue("error", "ZIP_LEAKED_ARTIFACT", info.filename, "Forbidden non-ePub artifact leaked into archive.")
+                    )
+    except zipfile.BadZipFile as exc:
+        errors.append(LintIssue("error", "ZIP_CORRUPTED", output_epub.name, f"Invalid ZIP archive: {exc}"))
+        return LintReport(ok=False, target=str(output_epub), errors=errors, warnings=warnings)
+
+    # 2. Extract both source & output into temp directories for deep XML/content validation
+    with tempfile.TemporaryDirectory() as tmp:
+        orig_dir = Path(tmp) / "orig"
+        out_dir = Path(tmp) / "out"
+        with zipfile.ZipFile(source_epub, "r") as zf:
+            zf.extractall(orig_dir)
+        with zipfile.ZipFile(output_epub, "r") as zf:
+            zf.extractall(out_dir)
+
+        orig_opf_rel, orig_cdir = locate_opf(orig_dir)
+        out_opf_rel, out_cdir = locate_opf(out_dir)
+
+        e, w = lint_opf(orig_dir / orig_opf_rel, out_dir / out_opf_rel, lang_spec, mode)
+        errors.extend(e)
+        warnings.extend(w)
+
+        out_opf_root = ET.parse(out_dir / out_opf_rel).getroot()
+        manifest: Dict[str, Dict[str, str]] = {}
+        toc_ncx: Optional[str] = None
+        toc_xhtml: Optional[str] = None
+        css_files: List[str] = []
+
+        for elem in out_opf_root.iter():
+            if _local(elem.tag) == "item":
+                iid = elem.attrib.get("id", "")
+                href = elem.attrib.get("href", "")
+                mt = elem.attrib.get("media-type", "")
+                props = elem.attrib.get("properties", "")
+                rel = posixpath.normpath(posixpath.join(out_cdir, href)) if out_cdir else posixpath.normpath(href)
+                manifest[iid] = {"rel": rel, "mt": mt, "props": props}
+                if mt == "application/x-dtbncx+xml":
+                    toc_ncx = rel
+                if "nav" in props.split():
+                    toc_xhtml = rel
+                if mt == "text/css":
+                    css_files.append(rel)
+
+        # Bilingual CSS check
+        if mode == OutputMode.BILINGUAL:
+            has_translated_css = any(
+                (out_dir / c).is_file() and ".translated" in (out_dir / c).read_text(encoding="utf-8", errors="replace")
+                for c in css_files
+            )
+            if not has_translated_css:
+                errors.append(
+                    LintIssue("error", "BILINGUAL_CSS_MISSING", output_epub.name, "Bilingual mode requires .translated CSS rule.")
+                )
+
+        if toc_ncx and (orig_dir / toc_ncx).is_file() and (out_dir / toc_ncx).is_file():
+            e, w = lint_toc_ncx(orig_dir / toc_ncx, out_dir / toc_ncx, lang_spec)
+            errors.extend(e)
+            warnings.extend(w)
+
+        if toc_xhtml and (orig_dir / toc_xhtml).is_file() and (out_dir / toc_xhtml).is_file():
+            e, w = lint_toc_xhtml(orig_dir / toc_xhtml, out_dir / toc_xhtml, lang_spec)
+            errors.extend(e)
+            warnings.extend(w)
+
+        for elem in out_opf_root.iter():
+            if _local(elem.tag) != "itemref":
+                continue
+            item = manifest.get(elem.attrib.get("idref", ""))
+            if not item or item["mt"] != "application/xhtml+xml":
+                continue
+            rel = item["rel"]
+            if rel == toc_xhtml:
+                continue
+            if (orig_dir / rel).is_file() and (out_dir / rel).is_file():
+                e, w = lint_xhtml_pair(orig_dir / rel, out_dir / rel, rel, lang_spec, mode)
+                errors.extend(e)
+                warnings.extend(w)
+
+    return LintReport(ok=len(errors) == 0, target=str(output_epub), errors=errors, warnings=warnings)
