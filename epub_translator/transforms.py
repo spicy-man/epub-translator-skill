@@ -24,6 +24,13 @@ _FORBIDDEN_EXTENSIONS = {".py", ".txt", ".md", ".log"}
 _FORBIDDEN_DIR_PREFIXES = ("_", ".")
 
 
+def _register_opf_namespaces() -> None:
+    """Register OPF/DC/DCTERMS prefixes without overwriting `opf:` attribute prefixes."""
+    ET.register_namespace("opf", OPF_NS)
+    ET.register_namespace("dc", DC_NS)
+    ET.register_namespace("dcterms", "http://purl.org/dc/terms/")
+
+
 def update_opf_metadata(
     opf_src: Path,
     opf_dst: Path,
@@ -47,10 +54,7 @@ def update_opf_metadata(
     xml_text = opf_src.read_text(encoding="utf-8")
 
     # Preserve namespace prefixes cleanly on serialization.
-    ET.register_namespace("", OPF_NS)
-    ET.register_namespace("dc", DC_NS)
-    ET.register_namespace("opf", OPF_NS)
-    ET.register_namespace("dcterms", "http://purl.org/dc/terms/")
+    _register_opf_namespaces()
 
     root = ET.fromstring(xml_text)
 
@@ -154,8 +158,7 @@ def optimize_reader_layout(staging_dir: Path, lang_spec: LanguageSpec) -> List[s
 
 def _inject_bilingual_css(staging_dir: Path, opf_rel: str, content_dir: str) -> None:
     opf_path = staging_dir / opf_rel
-    ET.register_namespace("", OPF_NS)
-    ET.register_namespace("dc", DC_NS)
+    _register_opf_namespaces()
     tree = ET.parse(opf_path)
     root = tree.getroot()
 

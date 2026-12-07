@@ -129,6 +129,26 @@ def lint_xhtml_pair(
                     )
                 )
 
+        # 3b. Check <img alt> is not concatenating original English + CJK translation
+        orig_alts = _extract_attrs(orig_root, "alt")
+        trans_alts = _extract_attrs(trans_root, "alt")
+        for o_alt, t_alt in zip(orig_alts, trans_alts):
+            if (
+                len(o_alt) >= 6
+                and o_alt in t_alt
+                and o_alt != t_alt
+                and lang_spec.short_code in ("zh", "ja", "ko")
+                and _CJK_RE.search(t_alt)
+            ):
+                errors.append(
+                    LintIssue(
+                        "error",
+                        "IMG_ALT_BILINGUAL_CONCAT",
+                        rel_name,
+                        f"<img alt> must be translation-only, not concatenated with original: {t_alt!r}",
+                    )
+                )
+
     # 4. Bilingual mode check: at least one .translated block if body has text paragraphs
     body = None
     for elem in trans_root.iter():

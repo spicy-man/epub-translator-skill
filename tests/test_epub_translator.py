@@ -324,6 +324,62 @@ class TestTransformsAndLinter(unittest.TestCase):
             self.assertIn("TOC_BILINGUAL_CONCAT", codes)
             self.assertIn("TOC_PAGELIST_MODIFIED", codes)
 
+    def test_bilingual_without_css_preserves_opf_creator_attributes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = create_sample_epub(root / "input" / "NoCss.epub", include_css=False)
+            work = root / "_work" / "NoCss_translation_work"
+            inspect_epub(src, work)
+            update_opf_metadata(
+                opf_src=work / "OEBPS" / "content.opf",
+                opf_dst=work / "_translated" / "OEBPS" / "content.opf",
+                target_lang="zh-CN",
+                mode=OutputMode.BILINGUAL,
+                translated_title="无样式表测试",
+                translated_description="测试描述。",
+            )
+            out = package_epub(work, src, "zh-CN", OutputMode.BILINGUAL, root / "output")
+            with zipfile.ZipFile(out, "r") as zf:
+                opf_root = ET.fromstring(zf.read("OEBPS/content.opf"))
+                creators = list(opf_root.iter(f"{{{DC_NS}}}creator"))
+                self.assertEqual(len(creators), 1)
+                self.assertEqual(
+                    creators[0].attrib.get("{http://www.idpf.org/2007/opf}file-as"),
+                    "Doe, Jane",
+                )
+                self.assertEqual(
+                    creators[0].attrib.get("{http://www.idpf.org/2007/opf}role"),
+                    "aut",
+                )
+
+    def test_linter_catches_img_alt_bilingual_concat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = create_sample_epub(root / "input" / "AltTest.epub")
+            work = root / "_work" / "AltTest_translation_work"
+            inspect_epub(src, work)
+            self._populate_translated_pure(work)
+            ch1_path = work / "_translated" / "OEBPS" / "Text" / "ch01.xhtml"
+            ch1_path.write_text(
+                ch1_path.read_text(encoding="utf-8").replace(
+                    'alt="流水线架构图"',
+                    'alt="流水线架构图 (Architecture diagram of the pipeline)"',
+                ),
+                encoding="utf-8",
+            )
+            update_opf_metadata(
+                opf_src=work / "OEBPS" / "content.opf",
+                opf_dst=work / "_translated" / "OEBPS" / "content.opf",
+                target_lang="zh-CN",
+                mode=OutputMode.PURE,
+                translated_title="图片属性测试",
+                translated_description="测试描述。",
+            )
+            out = package_epub(work, src, "zh-CN", OutputMode.PURE, root / "output")
+            report = lint_epub(src, out, "zh-CN", OutputMode.PURE)
+            self.assertFalse(report.ok)
+            self.assertIn("IMG_ALT_BILINGUAL_CONCAT", {e.code for e in report.errors})
+
 
 if __name__ == "__main__":
     unittest.main()
