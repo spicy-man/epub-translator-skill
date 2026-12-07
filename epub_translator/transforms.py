@@ -113,7 +113,7 @@ def optimize_reader_layout(staging_dir: Path, lang_spec: LanguageSpec) -> List[s
     root = tree.getroot()
 
     div_open_re = re.compile(
-        r'<div(\b[^>]*class=["\'][^"\']*\b(?:item|calibre\d*|para|paragraph)\b[^"\']*["\'][^>]*)>(.*?)</div>',
+        r'<div(\b[^>]*class=["\'][^"\']*\b(?:item|calibre\d*|para|paragraph)\b[^"\']*["\'][^>]*)>((?:(?!</?div\b).)*?)</div>',
         re.IGNORECASE | re.DOTALL,
     )
 

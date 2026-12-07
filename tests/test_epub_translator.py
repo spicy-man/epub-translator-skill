@@ -380,6 +380,42 @@ class TestTransformsAndLinter(unittest.TestCase):
             self.assertFalse(report.ok)
             self.assertIn("IMG_ALT_BILINGUAL_CONCAT", {e.code for e in report.errors})
 
+    def test_layout_optimizer_skips_nested_div_wrappers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = create_sample_epub(root / "input" / "Nested.epub", with_layout_issues=True)
+            work = root / "_work" / "Nested_translation_work"
+            inspect_epub(src, work)
+            ch1 = work / "_translated" / "OEBPS" / "Text" / "ch01.xhtml"
+            ch1.parent.mkdir(parents=True, exist_ok=True)
+            ch1.write_text(
+                """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">
+<head><title>Ch1</title></head>
+<body>
+  <div class="item"><div class="inner">保留外层嵌套结构</div></div>
+  <div class="calibre1">普通叶子段落</div>
+</body>
+</html>
+""",
+                encoding="utf-8",
+            )
+            update_opf_metadata(
+                opf_src=work / "OEBPS" / "content.opf",
+                opf_dst=work / "_translated" / "OEBPS" / "content.opf",
+                target_lang="zh-CN",
+                mode=OutputMode.PURE,
+                translated_title="嵌套测试",
+                translated_description="测试描述。",
+            )
+            out = package_epub(work, src, "zh-CN", OutputMode.PURE, root / "output", optimize_layout=True)
+            with zipfile.ZipFile(out, "r") as zf:
+                out_ch1 = zf.read("OEBPS/Text/ch01.xhtml").decode("utf-8")
+                # Must parse cleanly as valid XML and only convert leaf paragraph div
+                ET.fromstring(out_ch1)
+                self.assertIn('<div class="item"><div class="inner">保留外层嵌套结构</div></div>', out_ch1)
+                self.assertIn('<p class="calibre1">普通叶子段落</p>', out_ch1)
+
 
 if __name__ == "__main__":
     unittest.main()
