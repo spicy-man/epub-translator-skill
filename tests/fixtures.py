@@ -181,3 +181,122 @@ def create_sample_epub(
 """
 
     return _write_epub(path, files)
+
+
+def create_rich_epub(path: Path) -> Path:
+    """Create a synthetic ePub with internal HTML TOC, heading-classed <p>, Calibre split body, and backmatter."""
+    files: Dict[str, str] = {
+        "META-INF/container.xml": """<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>
+""",
+        "OEBPS/content.opf": """<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:identifier id="bookid">urn:uuid:rich-book-1234</dc:identifier>
+    <dc:title>Architecture of Reliability</dc:title>
+    <dc:creator opf:file-as="Smith, Alex" opf:role="aut">Alex Smith</dc:creator>
+    <dc:language>en</dc:language>
+    <dc:description>Essays on software reliability and organizational clarity.</dc:description>
+    <meta property="dcterms:modified">2024-02-01T12:00:00Z</meta>
+  </metadata>
+  <manifest>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="nav" href="toc.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+    <item id="css" href="Styles/main.css" media-type="text/css"/>
+    <item id="contents" href="Text/contents.xhtml" media-type="application/xhtml+xml"/>
+    <item id="split0" href="Text/index_split_000.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch01" href="Text/ch01.xhtml" media-type="application/xhtml+xml"/>
+    <item id="sources" href="Text/sources.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine toc="ncx">
+    <itemref idref="contents"/>
+    <itemref idref="split0"/>
+    <itemref idref="ch01"/>
+    <itemref idref="sources"/>
+  </spine>
+</package>
+""",
+        "OEBPS/Styles/main.css": "body { font-family: serif; font-size: 1em; }\np { margin: 0.5em 0; }\n",
+        "OEBPS/toc.ncx": """<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <head><meta name="dtb:uid" content="urn:uuid:rich-book-1234"/></head>
+  <docTitle><text>Architecture of Reliability</text></docTitle>
+  <navMap>
+    <navPoint id="np-0" playOrder="1">
+      <navLabel><text>Prologue: The Quiet Failure</text></navLabel>
+      <content src="Text/index_split_000.xhtml"/>
+    </navPoint>
+    <navPoint id="np-1" playOrder="2">
+      <navLabel><text>Chasing Paper Tigers</text></navLabel>
+      <content src="Text/ch01.xhtml"/>
+    </navPoint>
+    <navPoint id="np-2" playOrder="3">
+      <navLabel><text>Sources and Notes</text></navLabel>
+      <content src="Text/sources.xhtml"/>
+    </navPoint>
+  </navMap>
+</ncx>
+""",
+        "OEBPS/toc.xhtml": """<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="en" lang="en">
+<head><title>Table of Contents</title></head>
+<body>
+  <nav epub:type="toc">
+    <h1>Contents</h1>
+    <ol>
+      <li><a href="Text/index_split_000.xhtml">Prologue: The Quiet Failure</a></li>
+      <li><a href="Text/ch01.xhtml">Chasing Paper Tigers</a></li>
+      <li><a href="Text/sources.xhtml">Sources and Notes</a></li>
+    </ol>
+  </nav>
+</body>
+</html>
+""",
+        "OEBPS/Text/contents.xhtml": """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">
+<head><title>Contents</title><link rel="stylesheet" type="text/css" href="../Styles/main.css"/></head>
+<body>
+  <h1>Contents</h1>
+  <p><a href="index_split_000.xhtml">Prologue: The Quiet Failure</a></p>
+  <p><a href="ch01.xhtml">Chasing Paper Tigers</a></p>
+  <p><a href="sources.xhtml">Sources and Notes</a></p>
+</body>
+</html>
+""",
+        "OEBPS/Text/index_split_000.xhtml": """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">
+<head><title>Prologue</title><link rel="stylesheet" type="text/css" href="../Styles/main.css"/></head>
+<body>
+  <p class="chapter-title">Prologue: The Quiet Failure</p>
+  <p>As Fred Brooks argued in <em>The Mythical Man-Month</em>, essential complexity resists quick fixes.</p>
+</body>
+</html>
+""",
+        "OEBPS/Text/ch01.xhtml": """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">
+<head><title>Chapter 1</title><link rel="stylesheet" type="text/css" href="../Styles/main.css"/></head>
+<body>
+  <h1 id="tigers">Chasing Paper Tigers</h1>
+  <p>Regulators spent years chasing powerless decoys while systemic risks multiplied unchecked.</p>
+  <p class="h2title">The Elephant in the Server Room</p>
+  <p>Everyone avoided mentioning the single point of failure in the core router, echoing <em>Seeing Like a State</em>.</p>
+</body>
+</html>
+""",
+        "OEBPS/Text/sources.xhtml": """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">
+<head><title>Sources</title><link rel="stylesheet" type="text/css" href="../Styles/main.css"/></head>
+<body>
+  <h1>Sources and Notes</h1>
+  <h2>Chasing Paper Tigers</h2>
+  <p>See the discussion in Chasing Paper Tigers and <a href="ch01.xhtml#tigers">Chasing Paper Tigers</a>.</p>
+  <p>Classic references include <em>The Mythical Man-Month</em> and <em>Seeing Like a State</em>.</p>
+</body>
+</html>
+""",
+    }
+    return _write_epub(path, files)

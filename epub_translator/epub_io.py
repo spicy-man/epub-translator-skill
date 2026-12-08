@@ -17,6 +17,7 @@ from .types import (
     EpubMetadata,
     LayoutIssue,
     SpineItem,
+    SpineRole,
 )
 
 CONTAINER_NS = "urn:oasis:names:tc:opendocument:xmlns:container"
@@ -39,6 +40,100 @@ _CSS_SMALL_FONT_RE = re.compile(
     r"font-size\s*:\s*(0?\.[0-8]\d*)\s*rem\b",
     re.IGNORECASE,
 )
+
+_TOC_STEM_RE = re.compile(
+    r"^(?:toc|cont|contents|table[-_]?of[-_]?contents|bundle[-_]?content|nav)\d*$",
+    re.IGNORECASE,
+)
+_BACKMATTER_STEM_RE = re.compile(
+    r"(?:^|[-_.])(?:notes?|endnotes?|footnotes?|sources?|biblio(?:graphy)?|references?|works[-_]?cited|further[-_]?reading)(?:[-_.]?\d*)$",
+    re.IGNORECASE,
+)
+_INDEX_STEM_RE = re.compile(r"(?:^|[-_.])index\d*$", re.IGNORECASE)
+_BACKMATTER_EPUB_TYPES = {
+    "notes",
+    "endnotes",
+    "rearnotes",
+    "footnotes",
+    "bibliography",
+    "index",
+    "glossary",
+}
+_OPS_TYPE_ATTR = "{http://www.idpf.org/2007/ops}type"
+
+
+def parse_guide_roles(root: ET.Element, content_dir: str) -> Dict[str, str]:
+    """Extract OPF <guide><reference type=... href=...> mapped to normalized rel_path."""
+    roles: Dict[str, str] = {}
+    for elem in root.iter():
+        local = elem.tag.split("}", 1)[-1]
+        if local == "reference":
+            ref_type = (elem.attrib.get("type") or "").strip().lower()
+            href = (elem.attrib.get("href") or "").strip()
+            if ref_type and href:
+                roles[_join_epub_path(content_dir, href)] = ref_type
+    return roles
+
+
+def classify_spine_role(
+    rel_path: str,
+    abs_path: Path,
+    spine_index: int,
+    spine_total: int,
+    toc_xhtml: Optional[str],
+    guide_roles: Dict[str, str],
+) -> SpineRole:
+    """Classify a spine XHTML document as toc, backmatter, or body."""
+    if toc_xhtml and rel_path == toc_xhtml:
+        return SpineRole.TOC
+    guide_type = guide_roles.get(rel_path, "")
+    if guide_type == "toc":
+        return SpineRole.TOC
+
+    stem = posixpath.splitext(posixpath.basename(rel_path))[0]
+    if _TOC_STEM_RE.match(stem):
+        return SpineRole.TOC
+
+    xhtml_root: Optional[ET.Element] = None
+    if abs_path.is_file():
+        try:
+            xhtml_root = ET.fromstring(abs_path.read_text(encoding="utf-8", errors="replace"))
+        except ET.ParseError:
+            xhtml_root = None
+
+    if xhtml_root is not None:
+        for elem in xhtml_root.iter():
+            local = elem.tag.split("}", 1)[-1].lower()
+            ops_types = set(elem.attrib.get(_OPS_TYPE_ATTR, "").lower().split())
+            if local in ("nav", "section") and "toc" in ops_types:
+                return SpineRole.TOC
+
+    if guide_type in {"notes", "bibliography", "index", "glossary", "endnotes"}:
+        return SpineRole.BACKMATTER
+    if _BACKMATTER_STEM_RE.match(stem):
+        return SpineRole.BACKMATTER
+
+    # Avoid matching Calibre's index_split_* body files.
+    if not stem.lower().startswith("index_split") and _INDEX_STEM_RE.match(stem):
+        if spine_index > 0 and spine_index >= spine_total // 2:
+            return SpineRole.BACKMATTER
+        if xhtml_root is not None:
+            for elem in xhtml_root.iter():
+                local = elem.tag.split("}", 1)[-1].lower()
+                if local in ("h1", "h2", "h3", "title"):
+                    heading_txt = "".join(elem.itertext()).strip().lower()
+                    if heading_txt == "index":
+                        return SpineRole.BACKMATTER
+                    if local in ("h1", "h2", "h3") and heading_txt:
+                        break
+
+    if xhtml_root is not None:
+        for elem in xhtml_root.iter():
+            ops_types = set(elem.attrib.get(_OPS_TYPE_ATTR, "").lower().split())
+            if ops_types & _BACKMATTER_EPUB_TYPES:
+                return SpineRole.BACKMATTER
+
+    return SpineRole.BODY
 
 
 def _classify_size(size_bytes: int) -> str:
@@ -128,6 +223,7 @@ def inspect_epub(source_path: Path, work_dir: Path) -> EpubInspection:
 
     metadata = _parse_metadata(root)
     is_fixed_layout = _detect_fixed_layout(root)
+    guide_roles = parse_guide_roles(root, content_dir)
 
     manifest_by_id: Dict[str, Dict[str, str]] = {}
     toc_ncx: Optional[str] = None
@@ -162,42 +258,56 @@ def inspect_epub(source_path: Path, work_dir: Path) -> EpubInspection:
     non_utf8_files: List[str] = []
     layout_issues: List[LayoutIssue] = []
 
+    spine_items_raw: List[Tuple[str, Dict[str, str]]] = []
     for elem in root.iter():
         if elem.tag.endswith("}itemref") or elem.tag == "itemref":
             idref = elem.attrib.get("idref", "")
             item = manifest_by_id.get(idref)
             if not item or item["media_type"] != "application/xhtml+xml":
                 continue
-            rel_path = item["rel_path"]
-            abs_path = work_root / rel_path
-            size_bytes = abs_path.stat().st_size if abs_path.is_file() else 0
-            translated = (translated_root / rel_path).is_file()
-            spine.append(
-                SpineItem(
-                    id=idref,
-                    href=item["href"],
-                    rel_path=rel_path,
-                    size_bytes=size_bytes,
-                    size_bucket=_classify_size(size_bytes),
-                    translated=translated,
-                )
+            spine_items_raw.append((idref, item))
+
+    spine_total = len(spine_items_raw)
+    for spine_index, (idref, item) in enumerate(spine_items_raw):
+        rel_path = item["rel_path"]
+        abs_path = work_root / rel_path
+        size_bytes = abs_path.stat().st_size if abs_path.is_file() else 0
+        translated = (translated_root / rel_path).is_file()
+        role = classify_spine_role(
+            rel_path=rel_path,
+            abs_path=abs_path,
+            spine_index=spine_index,
+            spine_total=spine_total,
+            toc_xhtml=toc_xhtml,
+            guide_roles=guide_roles,
+        )
+        spine.append(
+            SpineItem(
+                id=idref,
+                href=item["href"],
+                rel_path=rel_path,
+                size_bytes=size_bytes,
+                size_bucket=_classify_size(size_bytes),
+                translated=translated,
+                role=role,
             )
-            if abs_path.is_file():
-                raw = abs_path.read_bytes()
-                enc_match = _XML_DECL_ENCODING_RE.search(raw[:256])
-                if enc_match:
-                    enc = enc_match.group(1).decode("ascii", errors="ignore").lower()
-                    if enc not in ("utf-8", "utf8"):
-                        non_utf8_files.append(rel_path)
-                text = raw.decode("utf-8", errors="replace")
-                if len(_DIV_PARA_RE.findall(text)) >= 2:
-                    layout_issues.append(
-                        LayoutIssue(
-                            code="DIV_PARAGRAPHS",
-                            file=rel_path,
-                            detail="Body paragraphs use <div> instead of <p>, breaking reader paragraph spacing controls.",
-                        )
+        )
+        if abs_path.is_file():
+            raw = abs_path.read_bytes()
+            enc_match = _XML_DECL_ENCODING_RE.search(raw[:256])
+            if enc_match:
+                enc = enc_match.group(1).decode("ascii", errors="ignore").lower()
+                if enc not in ("utf-8", "utf8"):
+                    non_utf8_files.append(rel_path)
+            text = raw.decode("utf-8", errors="replace")
+            if len(_DIV_PARA_RE.findall(text)) >= 2:
+                layout_issues.append(
+                    LayoutIssue(
+                        code="DIV_PARAGRAPHS",
+                        file=rel_path,
+                        detail="Body paragraphs use <div> instead of <p>, breaking reader paragraph spacing controls.",
                     )
+                )
 
     for css_rel in css_files:
         css_abs = work_root / css_rel
@@ -304,12 +414,31 @@ def plan_batches(
             mode="none",
             round_assignments=[],
             deferred_files=[],
+            phase="done",
+            phase_deferred_files=[],
         )
 
-    if len(remaining) == 1:
-        item = remaining[0]
+    phases = (
+        ("body", [i for i in remaining if i.role == SpineRole.BODY]),
+        ("backmatter", [i for i in remaining if i.role == SpineRole.BACKMATTER]),
+        ("toc", [i for i in remaining if i.role == SpineRole.TOC]),
+    )
+    active_phase = "body"
+    active_items: List[SpineItem] = []
+    phase_deferred: List[str] = []
+    found_active = False
+    for phase_name, items in phases:
+        if not found_active and items:
+            active_phase = phase_name
+            active_items = items
+            found_active = True
+        elif found_active:
+            phase_deferred.extend(i.rel_path for i in items)
+
+    if len(active_items) == 1:
+        item = active_items[0]
         return BatchPlan(
-            remaining_count=1,
+            remaining_count=len(remaining),
             skipped_files=skipped,
             size_summary=size_summary,
             mode="direct",
@@ -321,16 +450,18 @@ def plan_batches(
                 )
             ],
             deferred_files=[],
+            phase=active_phase,
+            phase_deferred_files=phase_deferred,
         )
 
-    worker_count = min(max_workers, len(remaining))
+    worker_count = min(max_workers, len(active_items))
     buckets: List[BatchAssignment] = [
         BatchAssignment(worker_index=i + 1, files=[], total_bytes=0)
         for i in range(worker_count)
     ]
     deferred: List[str] = []
 
-    for item in sorted(remaining, key=lambda x: x.size_bytes, reverse=True):
+    for item in sorted(active_items, key=lambda x: x.size_bytes, reverse=True):
         eligible = [
             b
             for b in buckets
@@ -352,4 +483,6 @@ def plan_batches(
         mode="parallel",
         round_assignments=non_empty,
         deferred_files=deferred,
+        phase=active_phase,
+        phase_deferred_files=phase_deferred,
     )

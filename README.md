@@ -10,9 +10,9 @@
 
 本项目将所有确定性步骤下沉为**零第三方依赖的强类型 Python CLI（`epub_translator`）+ 自动化 Linter**，并通过盲测消融实验将 Agent 指令（`AGENTS.md`）精简到最小不可约集合，让 Agent 专注于翻译质量与译风一致性：
 
-- **确定性工程逻辑全部代码化**：解包检查、DRM 检测、按字节/文件数分批规划、OPF 元数据更新、CSS/排版修复、打包以及全量结构校验。
+- **确定性工程逻辑全部代码化**：解包检查、DRM 检测、按角色（正文 → 注释/书目 → 内部目录）与字节/文件数分批规划、OPF 元数据更新、CSS/排版修复、打包以及全量结构校验。
 - **Agent 专注翻译**：翻译前确认目标语言、输出模式（纯译文 / 双语对照）、排版优化与译风档案（`style_profile.md`），其余交给 CLI。
-- **内置严格 Linter**：打包时自动校验 XML 合法性、章节截断、`<html lang>` 属性、OPF 元数据、目录、代码块完整性以及是否误打入临时文件。
+- **内置审校与严格 Linter**：`review` 提取各章标题（含 `.h2title`/`.chapter-title` 等样式类段落）及上下文段落与斜体书名对照；打包时自动校验 XML 合法性、章节/标题未译、`<html lang>` 属性、OPF 元数据、跨三端目录（`toc.ncx`/`toc.xhtml`/内部目录页）一致性、注释/参考文献回引对齐、斜体书名一致性、代码块完整性以及是否误打入临时文件。
 - **支持断点续译**：已翻译章节存放在 `<work_dir>/_translated/<relative_path>`，`plan` 会自动跳过已完成章节并复用 `style_profile.md`。
 
 ## Token 与上下文开销对比
@@ -56,22 +56,25 @@ python3 -m epub_translator --help
 # 1. 解包并检查 ePub（manifest、spine、DRM、排版问题、续译状态）
 python3 -m epub_translator inspect book.epub
 
-# 2. 为未翻译章节生成并行批次计划
+# 2. 按阶段（body -> backmatter -> toc）为未翻译章节生成并行批次计划
 python3 -m epub_translator plan book.epub --max-workers 3 --max-files 3 --max-bytes 200000
 
 # 3. （由 Agent 完成章节与目录翻译，写入 <work_dir>/_translated/<relative_path>）
 
-# 4. 确定性更新 content.opf 元数据
+# 4. 提取章节标题与上下文、斜体书名及跨文件一致性问题供审校
+python3 -m epub_translator review book.epub
+
+# 5. 确定性更新 content.opf 元数据
 python3 -m epub_translator update-opf \
   --work-dir _translation_work/<book> \
   --lang zh-CN \
   --mode pure \
   --title "译文书名"
 
-# 5. 注入样式/排版优化、打包成品 ePub 并自动执行 lint
+# 6. 注入样式/排版优化、打包成品 ePub 并自动执行 lint
 python3 -m epub_translator package book.epub --lang zh-CN --mode pure --optimize-layout
 
-# 6. 单独校验已打包的译本与原书
+# 7. 单独校验已打包的译本与原书
 python3 -m epub_translator lint book.epub output/<translated>.epub --lang zh-CN --mode pure
 ```
 
@@ -81,10 +84,11 @@ python3 -m epub_translator lint book.epub output/<translated>.epub --lang zh-CN 
 .
 ├── AGENTS.md                   # 精简后的 Agent 工作区指令
 ├── epub_translator/
-│   ├── cli.py                  # CLI 入口（inspect / plan / update-opf / package / lint）
-│   ├── epub_io.py              # ePub 解包、OPF/manifest/spine 解析与分批规划
+│   ├── cli.py                  # CLI 入口（inspect / plan / review / update-opf / package / lint）
+│   ├── epub_io.py              # ePub 解包、OPF/manifest/spine 角色分类与分阶段分批规划
+│   ├── review.py               # 标题与上下文提取、斜体书名追踪及跨文件一致性检查
 │   ├── transforms.py           # OPF 元数据更新、双语/排版 CSS 注入与打包
-│   ├── linter.py               # 结构、元数据、TOC 与译文完整性校验器
+│   ├── linter.py               # 结构、元数据、TOC、回引与译文完整性校验器
 │   ├── naming.py               # 语言规范化（BCP 47）与路径命名工具
 │   └── types.py                # 强类型数据结构定义
 ├── tests/                      # 单元测试与集成测试

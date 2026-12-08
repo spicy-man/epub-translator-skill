@@ -17,9 +17,10 @@ from epub_translator.naming import (
     resolve_input_path,
     sanitize_stem,
 )
+from epub_translator.review import review_translations
 from epub_translator.transforms import package_epub, update_opf_metadata
-from epub_translator.types import EpubError, OutputMode
-from tests.fixtures import create_sample_epub
+from epub_translator.types import EpubError, OutputMode, SpineRole
+from tests.fixtures import create_rich_epub, create_sample_epub
 
 
 class TestNaming(unittest.TestCase):
@@ -415,6 +416,358 @@ class TestTransformsAndLinter(unittest.TestCase):
                 ET.fromstring(out_ch1)
                 self.assertIn('<div class="item"><div class="inner">保留外层嵌套结构</div></div>', out_ch1)
                 self.assertIn('<p class="calibre1">普通叶子段落</p>', out_ch1)
+
+
+class TestReviewAndCrossFileConsistency(unittest.TestCase):
+    def _write_rich_translations(
+        self,
+        work: Path,
+        *,
+        bilingual: bool = False,
+        untranslated_heading: bool = False,
+        mismatch_internal_toc: bool = False,
+        mismatch_backmatter_heading: bool = False,
+        drift_backmatter_citation: bool = False,
+        inconsistent_italic: bool = False,
+    ) -> None:
+        t_root = work / "_translated" / "OEBPS"
+        (t_root / "Text").mkdir(parents=True, exist_ok=True)
+
+        book_myth_sources = "《人月神话》（新版）" if inconsistent_italic else "《人月神话》"
+        tigers_trans = "Chasing Paper Tigers" if untranslated_heading else "追逐纸老虎"
+        toc_tigers = "追猎纸老虎" if mismatch_internal_toc else tigers_trans
+        back_tigers = "纸老虎追踪" if mismatch_backmatter_heading else tigers_trans
+        back_citation_text = (
+            "参见《虚假威胁》中的讨论" if drift_backmatter_citation else f"参见“{tigers_trans}”中的讨论"
+        )
+
+        if bilingual:
+            (t_root / "Text" / "index_split_000.xhtml").write_text(
+                """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">
+<head><title>Prologue</title><link rel="stylesheet" type="text/css" href="../Styles/main.css"/></head>
+<body>
+  <p class="chapter-title">Prologue: The Quiet Failure</p>
+  <p class="chapter-title translated">序言：悄然蔓延的失效</p>
+  <p>As Fred Brooks argued in <em>The Mythical Man-Month</em>, essential complexity resists quick fixes.</p>
+  <p class="translated">正如弗雷德·布鲁克斯在<em>《人月神话》</em>中所论证的那样，本质复杂性难以靠权宜之计化解。</p>
+</body>
+</html>
+""",
+                encoding="utf-8",
+            )
+            (t_root / "Text" / "ch01.xhtml").write_text(
+                f"""<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">
+<head><title>Chapter 1</title><link rel="stylesheet" type="text/css" href="../Styles/main.css"/></head>
+<body>
+  <h1 id="tigers">Chasing Paper Tigers</h1>
+  <h1 class="translated">{tigers_trans}</h1>
+  <p>Regulators spent years chasing powerless decoys while systemic risks multiplied unchecked.</p>
+  <p class="translated">监管者多年来一直在追逐毫无威慑力的稻草人，系统性风险却在暗中成倍累积。</p>
+  <p class="h2title">The Elephant in the Server Room</p>
+  <p class="h2title translated">机房里视而不见的灰犀牛</p>
+  <p>Everyone avoided mentioning the single point of failure in the core router, echoing <em>Seeing Like a State</em>.</p>
+  <p class="translated">人人都避而不谈核心路由器的单点故障，这与<em>《国家的视角》</em>中的洞见如出一辙。</p>
+</body>
+</html>
+""",
+                encoding="utf-8",
+            )
+            (t_root / "Text" / "sources.xhtml").write_text(
+                f"""<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">
+<head><title>Sources</title><link rel="stylesheet" type="text/css" href="../Styles/main.css"/></head>
+<body>
+  <h1>Sources and Notes</h1>
+  <h1 class="translated">资料来源与注释</h1>
+  <h2>Chasing Paper Tigers</h2>
+  <h2 class="translated">{back_tigers}</h2>
+  <p>See the discussion in Chasing Paper Tigers and <a href="ch01.xhtml#tigers">Chasing Paper Tigers</a>.</p>
+  <p class="translated">{back_citation_text}与<a href="ch01.xhtml#tigers">{back_tigers}</a>。</p>
+  <p>Classic references include <em>The Mythical Man-Month</em> and <em>Seeing Like a State</em>.</p>
+  <p class="translated">经典参考文献包括<em>{book_myth_sources}</em>和<em>《国家的视角》</em>。</p>
+</body>
+</html>
+""",
+                encoding="utf-8",
+            )
+        else:
+            (t_root / "Text" / "index_split_000.xhtml").write_text(
+                """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">
+<head><title>Prologue</title><link rel="stylesheet" type="text/css" href="../Styles/main.css"/></head>
+<body>
+  <p class="chapter-title">序言：悄然蔓延的失效</p>
+  <p>正如弗雷德·布鲁克斯在<em>《人月神话》</em>中所论证的那样，本质复杂性难以靠权宜之计化解。</p>
+</body>
+</html>
+""",
+                encoding="utf-8",
+            )
+            (t_root / "Text" / "ch01.xhtml").write_text(
+                f"""<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">
+<head><title>Chapter 1</title><link rel="stylesheet" type="text/css" href="../Styles/main.css"/></head>
+<body>
+  <h1 id="tigers">{tigers_trans}</h1>
+  <p>监管者多年来一直在追逐毫无威慑力的稻草人，系统性风险却在暗中成倍累积。</p>
+  <p class="h2title">机房里视而不见的灰犀牛</p>
+  <p>人人都避而不谈核心路由器的单点故障，这与<em>《国家的视角》</em>中的洞见如出一辙。</p>
+</body>
+</html>
+""",
+                encoding="utf-8",
+            )
+            (t_root / "Text" / "sources.xhtml").write_text(
+                f"""<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">
+<head><title>Sources</title><link rel="stylesheet" type="text/css" href="../Styles/main.css"/></head>
+<body>
+  <h1>资料来源与注释</h1>
+  <h2>{back_tigers}</h2>
+  <p>{back_citation_text}与<a href="ch01.xhtml#tigers">{back_tigers}</a>。</p>
+  <p>经典参考文献包括<em>{book_myth_sources}</em>和<em>《国家的视角》</em>。</p>
+</body>
+</html>
+""",
+                encoding="utf-8",
+            )
+
+        # TOC files are always translation-only
+        (t_root / "Text" / "contents.xhtml").write_text(
+            f"""<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">
+<head><title>目录</title><link rel="stylesheet" type="text/css" href="../Styles/main.css"/></head>
+<body>
+  <h1>目录</h1>
+  <p><a href="index_split_000.xhtml">序言：悄然蔓延的失效</a></p>
+  <p><a href="ch01.xhtml">{toc_tigers}</a></p>
+  <p><a href="sources.xhtml">资料来源与注释</a></p>
+</body>
+</html>
+""",
+            encoding="utf-8",
+        )
+        (t_root / "toc.ncx").write_text(
+            f"""<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <head><meta name="dtb:uid" content="urn:uuid:rich-book-1234"/></head>
+  <docTitle><text>可靠性架构</text></docTitle>
+  <navMap>
+    <navPoint id="np-0" playOrder="1">
+      <navLabel><text>序言：悄然蔓延的失效</text></navLabel>
+      <content src="Text/index_split_000.xhtml"/>
+    </navPoint>
+    <navPoint id="np-1" playOrder="2">
+      <navLabel><text>{tigers_trans}</text></navLabel>
+      <content src="Text/ch01.xhtml"/>
+    </navPoint>
+    <navPoint id="np-2" playOrder="3">
+      <navLabel><text>资料来源与注释</text></navLabel>
+      <content src="Text/sources.xhtml"/>
+    </navPoint>
+  </navMap>
+</ncx>
+""",
+            encoding="utf-8",
+        )
+        (t_root / "toc.xhtml").write_text(
+            f"""<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="zh-CN" lang="zh-CN">
+<head><title>目录</title></head>
+<body>
+  <nav epub:type="toc">
+    <h1>目录</h1>
+    <ol>
+      <li><a href="Text/index_split_000.xhtml">序言：悄然蔓延的失效</a></li>
+      <li><a href="Text/ch01.xhtml">{tigers_trans}</a></li>
+      <li><a href="Text/sources.xhtml">资料来源与注释</a></li>
+    </ol>
+  </nav>
+</body>
+</html>
+""",
+            encoding="utf-8",
+        )
+
+    def test_spine_role_classification_and_phased_plan_batches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = create_rich_epub(root / "input" / "Rich.epub")
+            work = root / "_work" / "Rich_translation_work"
+
+            # Phase 1: body only (contents.xhtml and sources.xhtml deferred)
+            info1 = inspect_epub(src, work)
+            roles = {s.rel_path: s.role for s in info1.spine}
+            self.assertEqual(roles["OEBPS/Text/contents.xhtml"], SpineRole.TOC)
+            self.assertEqual(roles["OEBPS/Text/index_split_000.xhtml"], SpineRole.BODY)
+            self.assertEqual(roles["OEBPS/Text/ch01.xhtml"], SpineRole.BODY)
+            self.assertEqual(roles["OEBPS/Text/sources.xhtml"], SpineRole.BACKMATTER)
+
+            plan1 = plan_batches(info1)
+            self.assertEqual(plan1.phase, "body")
+            assigned1 = {f for a in plan1.round_assignments for f in a.files}
+            self.assertEqual(assigned1, {"OEBPS/Text/index_split_000.xhtml", "OEBPS/Text/ch01.xhtml"})
+            self.assertEqual(
+                plan1.phase_deferred_files,
+                ["OEBPS/Text/sources.xhtml", "OEBPS/Text/contents.xhtml"],
+            )
+
+            # Mark body translated -> Phase 2: backmatter (contents.xhtml still deferred)
+            self._write_rich_translations(work)
+            (work / "_translated" / "OEBPS" / "Text" / "sources.xhtml").unlink()
+            (work / "_translated" / "OEBPS" / "Text" / "contents.xhtml").unlink()
+            plan2 = plan_batches(inspect_epub(src, work))
+            self.assertEqual(plan2.phase, "backmatter")
+            self.assertEqual(plan2.mode, "direct")
+            self.assertEqual(plan2.round_assignments[0].files, ["OEBPS/Text/sources.xhtml"])
+            self.assertEqual(plan2.phase_deferred_files, ["OEBPS/Text/contents.xhtml"])
+
+            # Mark backmatter translated -> Phase 3: toc
+            self._write_rich_translations(work)
+            (work / "_translated" / "OEBPS" / "Text" / "contents.xhtml").unlink()
+            plan3 = plan_batches(inspect_epub(src, work))
+            self.assertEqual(plan3.phase, "toc")
+            self.assertEqual(plan3.mode, "direct")
+            self.assertEqual(plan3.round_assignments[0].files, ["OEBPS/Text/contents.xhtml"])
+            self.assertEqual(plan3.phase_deferred_files, [])
+
+            # Mark all translated -> done
+            self._write_rich_translations(work)
+            plan4 = plan_batches(inspect_epub(src, work))
+            self.assertEqual(plan4.phase, "done")
+            self.assertEqual(plan4.mode, "none")
+
+    def test_review_extracts_headings_context_and_italic_refs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = create_rich_epub(root / "input" / "Rich.epub")
+            work = root / "_work" / "Rich_translation_work"
+            inspect_epub(src, work)
+            self._write_rich_translations(work, inconsistent_italic=True)
+
+            report = review_translations(work, files=["ch01.xhtml"])
+            self.assertEqual(len(report.reviewed_files), 1)
+            ch1_review = report.reviewed_files[0]
+            self.assertEqual(ch1_review.file, "OEBPS/Text/ch01.xhtml")
+            self.assertEqual(len(ch1_review.headings), 2)
+            self.assertEqual(ch1_review.headings[0].orig, "Chasing Paper Tigers")
+            self.assertEqual(ch1_review.headings[0].translated, "追逐纸老虎")
+            self.assertIn("稻草人", ch1_review.headings[0].context_translated)
+            self.assertEqual(ch1_review.headings[1].tag, "p")
+            self.assertEqual(ch1_review.headings[1].css_class, "h2title")
+            self.assertEqual(ch1_review.headings[1].translated, "机房里视而不见的灰犀牛")
+
+            # body_title_map contains Prologue + ch01 headings
+            self.assertIn("OEBPS/Text/index_split_000.xhtml", report.body_title_map)
+            self.assertIn("OEBPS/Text/ch01.xhtml", report.body_title_map)
+
+            # italic_refs flags inconsistent translation of "The Mythical Man-Month"
+            myth = [r for r in report.italic_refs if r.orig == "The Mythical Man-Month"][0]
+            self.assertFalse(myth.consistent)
+            self.assertIn("ITALIC_TITLE_INCONSISTENT", {i.code for i in report.issues})
+
+    def test_linter_clean_bilingual_with_internal_toc_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = create_rich_epub(root / "input" / "Rich.epub")
+            work = root / "_work" / "Rich_translation_work"
+            inspect_epub(src, work)
+            self._write_rich_translations(work, bilingual=True)
+            update_opf_metadata(
+                opf_src=work / "OEBPS" / "content.opf",
+                opf_dst=work / "_translated" / "OEBPS" / "content.opf",
+                target_lang="zh-CN",
+                mode=OutputMode.BILINGUAL,
+                translated_title="可靠性架构",
+                translated_description="关于软件可靠性的随笔。",
+            )
+            out = package_epub(work, src, "zh-CN", OutputMode.BILINGUAL, root / "output")
+            report = lint_epub(src, out, "zh-CN", OutputMode.BILINGUAL)
+            self.assertTrue(report.ok, f"Unexpected errors: {report.errors}")
+            self.assertEqual(report.warnings, [])
+
+    def test_linter_catches_untranslated_heading_and_toc_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = create_rich_epub(root / "input" / "Rich.epub")
+            work = root / "_work" / "Rich_translation_work"
+            inspect_epub(src, work)
+            self._write_rich_translations(
+                work,
+                untranslated_heading=True,
+                mismatch_internal_toc=True,
+            )
+            update_opf_metadata(
+                opf_src=work / "OEBPS" / "content.opf",
+                opf_dst=work / "_translated" / "OEBPS" / "content.opf",
+                target_lang="zh-CN",
+                mode=OutputMode.PURE,
+                translated_title="可靠性架构",
+                translated_description="关于软件可靠性的随笔。",
+            )
+            out = package_epub(work, src, "zh-CN", OutputMode.PURE, root / "output")
+            report = lint_epub(src, out, "zh-CN", OutputMode.PURE)
+            self.assertFalse(report.ok)
+            codes = {e.code for e in report.errors}
+            self.assertIn("UNTRANSLATED_HEADING", codes)
+            self.assertIn("TOC_MISMATCH_ACROSS_TOCS", codes)
+            self.assertIn("TOC_HEADING_MISMATCH", codes)
+
+    def test_linter_catches_backmatter_drift_and_italic_inconsistency(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = create_rich_epub(root / "input" / "Rich.epub")
+            work = root / "_work" / "Rich_translation_work"
+            inspect_epub(src, work)
+            self._write_rich_translations(
+                work,
+                mismatch_backmatter_heading=True,
+                drift_backmatter_citation=True,
+                inconsistent_italic=True,
+            )
+            update_opf_metadata(
+                opf_src=work / "OEBPS" / "content.opf",
+                opf_dst=work / "_translated" / "OEBPS" / "content.opf",
+                target_lang="zh-CN",
+                mode=OutputMode.PURE,
+                translated_title="可靠性架构",
+                translated_description="关于软件可靠性的随笔。",
+            )
+            out = package_epub(work, src, "zh-CN", OutputMode.PURE, root / "output")
+            report = lint_epub(src, out, "zh-CN", OutputMode.PURE)
+            self.assertFalse(report.ok)
+            err_codes = {e.code for e in report.errors}
+            warn_codes = {w.code for w in report.warnings}
+            self.assertIn("BACKMATTER_HEADING_MISMATCH", err_codes)
+            self.assertIn("BACKMATTER_CITATION_DRIFT", warn_codes)
+            self.assertIn("ITALIC_TITLE_INCONSISTENT", warn_codes)
+
+    def test_linter_warns_when_title_italic_markup_dropped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = create_rich_epub(root / "input" / "Rich.epub")
+            work = root / "_work" / "Rich_translation_work"
+            inspect_epub(src, work)
+            self._write_rich_translations(work)
+            ch1_path = work / "_translated" / "OEBPS" / "Text" / "ch01.xhtml"
+            ch1_path.write_text(
+                ch1_path.read_text(encoding="utf-8").replace("<em>《国家的视角》</em>", "《国家的视角》"),
+                encoding="utf-8",
+            )
+            update_opf_metadata(
+                opf_src=work / "OEBPS" / "content.opf",
+                opf_dst=work / "_translated" / "OEBPS" / "content.opf",
+                target_lang="zh-CN",
+                mode=OutputMode.PURE,
+                translated_title="可靠性架构",
+                translated_description="关于软件可靠性的随笔。",
+            )
+            out = package_epub(work, src, "zh-CN", OutputMode.PURE, root / "output")
+            report = lint_epub(src, out, "zh-CN", OutputMode.PURE)
+            self.assertTrue(report.ok)
+            self.assertIn("ITALIC_MARKUP_DROPPED", {w.code for w in report.warnings})
 
 
 if __name__ == "__main__":

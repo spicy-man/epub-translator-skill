@@ -10,6 +10,7 @@ from pathlib import Path
 from .epub_io import inspect_epub, locate_opf, plan_batches
 from .linter import lint_epub
 from .naming import build_work_dir, normalize_language, resolve_input_path
+from .review import review_translations
 from .transforms import package_epub, update_opf_metadata
 from .types import EpubError, OutputMode
 
@@ -90,6 +91,16 @@ def _cmd_lint(args: argparse.Namespace) -> int:
     return 0 if report.ok else 2
 
 
+def _cmd_review(args: argparse.Namespace) -> int:
+    repo_root = Path(args.repo_root).resolve()
+    source_path = resolve_input_path(args.source, repo_root)
+    work_dir = Path(args.work_dir).resolve() if args.work_dir else build_work_dir(source_path, repo_root)
+    report = review_translations(work_dir, files=args.files)
+    print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+    has_errors = any(issue.severity == "error" for issue in report.issues)
+    return 2 if has_errors else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="epub_translator", description="Typed ePub translation toolkit & linter.")
     parser.add_argument("--repo-root", default=".", help="Workspace root directory (default: .)")
@@ -133,6 +144,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_lint.add_argument("--lang", required=True)
     p_lint.add_argument("--mode", choices=["pure", "bilingual"], default="pure")
     p_lint.set_defaults(func=_cmd_lint)
+
+    p_rev = sub.add_parser("review", help="Extract headings with context, italic refs, and cross-file consistency issues.")
+    p_rev.add_argument("source", help="Source ePub path or filename in input/")
+    p_rev.add_argument("--work-dir", help="Optional custom work directory")
+    p_rev.add_argument("--files", nargs="+", help="Optional filter of relative paths or basenames to review")
+    p_rev.set_defaults(func=_cmd_review)
 
     return parser
 

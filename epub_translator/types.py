@@ -16,6 +16,12 @@ class OutputMode(str, Enum):
     BILINGUAL = "bilingual"
 
 
+class SpineRole(str, Enum):
+    BODY = "body"
+    BACKMATTER = "backmatter"
+    TOC = "toc"
+
+
 @dataclass(frozen=True)
 class LanguageSpec:
     bcp47: str
@@ -51,6 +57,7 @@ class SpineItem:
     size_bytes: int
     size_bucket: str
     translated: bool
+    role: SpineRole = SpineRole.BODY
 
 
 @dataclass
@@ -89,6 +96,8 @@ class BatchPlan:
     mode: str  # "none" | "direct" | "parallel"
     round_assignments: List[BatchAssignment]
     deferred_files: List[str]
+    phase: str = "done"  # "body" | "backmatter" | "toc" | "done"
+    phase_deferred_files: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -108,6 +117,43 @@ class LintReport:
     target: str
     errors: List[LintIssue] = field(default_factory=list)
     warnings: List[LintIssue] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class HeadingEntry:
+    tag: str
+    css_class: str
+    elem_id: str
+    orig: str
+    translated: str
+    context_orig: str
+    context_translated: str
+
+
+@dataclass
+class FileReview:
+    file: str
+    role: str
+    headings: List[HeadingEntry] = field(default_factory=list)
+
+
+@dataclass
+class ItalicVariant:
+    orig: str
+    occurrences: Dict[str, List[str]] = field(default_factory=dict)
+    consistent: bool = True
+
+
+@dataclass
+class ReviewReport:
+    work_dir: str
+    reviewed_files: List[FileReview] = field(default_factory=list)
+    body_title_map: Dict[str, List[Dict[str, str]]] = field(default_factory=dict)
+    italic_refs: List[ItalicVariant] = field(default_factory=list)
+    issues: List[LintIssue] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

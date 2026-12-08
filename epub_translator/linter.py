@@ -10,9 +10,10 @@ import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from .epub_io import DC_NS, locate_opf
+from .epub_io import DC_NS, classify_spine_role, locate_opf, parse_guide_roles
 from .naming import is_valid_bcp47, normalize_language
-from .types import LanguageSpec, LintIssue, LintReport, OutputMode
+from .review import _collect_toc_links_from_xhtml, analyze_cross_file_consistency
+from .types import LanguageSpec, LintIssue, LintReport, OutputMode, SpineRole
 
 _FORBIDDEN_ARCHIVE_EXTS = {".py", ".txt", ".md", ".log"}
 _FORBIDDEN_ARCHIVE_PARTS = {"_translation_work", "_translated", "_staging", "__pycache__"}
@@ -52,6 +53,8 @@ def lint_xhtml_pair(
     rel_name: str,
     lang_spec: LanguageSpec,
     mode: OutputMode,
+    *,
+    is_toc: bool = False,
 ) -> Tuple[List[LintIssue], List[LintIssue]]:
     errors: List[LintIssue] = []
     warnings: List[LintIssue] = []
@@ -149,6 +152,27 @@ def lint_xhtml_pair(
                     )
                 )
 
+        # 3c. Internal HTML TOC pages must not concatenate original + translation in links
+        if is_toc:
+            o_links = _collect_toc_links_from_xhtml(orig_root, rel_name, is_nav_toc=False)
+            t_links = _collect_toc_links_from_xhtml(trans_root, rel_name, is_nav_toc=False)
+            for (_, _, o_txt), (_, _, t_txt) in zip(o_links, t_links):
+                if (
+                    len(o_txt) >= 6
+                    and o_txt in t_txt
+                    and o_txt != t_txt
+                    and lang_spec.short_code in ("zh", "ja", "ko")
+                    and _CJK_RE.search(t_txt)
+                ):
+                    errors.append(
+                        LintIssue(
+                            "error",
+                            "TOC_BILINGUAL_CONCAT",
+                            rel_name,
+                            f"TOC link must be translation-only, not concatenated: {t_txt!r}",
+                        )
+                    )
+
     # 4. Bilingual mode check: at least one .translated block if body has text paragraphs
     body = None
     for elem in trans_root.iter():
@@ -162,7 +186,7 @@ def lint_xhtml_pair(
             if _local(e.tag).lower() in ("p", "h1", "h2", "h3", "h4", "li", "blockquote")
             and len(_collect_text(e)) >= 15
         ]
-        if mode == OutputMode.BILINGUAL and paragraphs:
+        if mode == OutputMode.BILINGUAL and paragraphs and not is_toc:
             translated_els = [
                 e
                 for e in body.iter()
@@ -571,18 +595,57 @@ def lint_epub(
             errors.extend(e)
             warnings.extend(w)
 
+        spine_rels: List[str] = []
         for elem in out_opf_root.iter():
             if _local(elem.tag) != "itemref":
                 continue
             item = manifest.get(elem.attrib.get("idref", ""))
             if not item or item["mt"] != "application/xhtml+xml":
                 continue
-            rel = item["rel"]
+            spine_rels.append(item["rel"])
+
+        guide_roles = parse_guide_roles(out_opf_root, out_cdir)
+        spine_roles: List[Tuple[str, SpineRole]] = []
+        total_spine = len(spine_rels)
+        for idx, rel in enumerate(spine_rels):
+            role = classify_spine_role(
+                rel_path=rel,
+                abs_path=orig_dir / rel,
+                spine_index=idx,
+                spine_total=total_spine,
+                toc_xhtml=toc_xhtml,
+                guide_roles=guide_roles,
+            )
+            spine_roles.append((rel, role))
             if rel == toc_xhtml:
                 continue
             if (orig_dir / rel).is_file() and (out_dir / rel).is_file():
-                e, w = lint_xhtml_pair(orig_dir / rel, out_dir / rel, rel, lang_spec, mode)
+                e, w = lint_xhtml_pair(
+                    orig_dir / rel,
+                    out_dir / rel,
+                    rel,
+                    lang_spec,
+                    mode,
+                    is_toc=(role == SpineRole.TOC),
+                )
                 errors.extend(e)
                 warnings.extend(w)
+
+        cross_issues, _, _ = analyze_cross_file_consistency(
+            orig_dir=orig_dir,
+            trans_dir=out_dir,
+            spine_roles=spine_roles,
+            toc_ncx=toc_ncx,
+            toc_xhtml=toc_xhtml,
+            check_untranslated_headings=(
+                lang_spec.short_code in ("zh", "ja", "ko") and mode == OutputMode.PURE
+            ),
+            bilingual=(mode == OutputMode.BILINGUAL),
+        )
+        for issue in cross_issues:
+            if issue.severity == "error":
+                errors.append(issue)
+            else:
+                warnings.append(issue)
 
     return LintReport(ok=len(errors) == 0, target=str(output_epub), errors=errors, warnings=warnings)
