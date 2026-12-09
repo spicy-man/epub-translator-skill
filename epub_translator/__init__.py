@@ -13,7 +13,10 @@ from .types import (
     OutputMode,
 )
 
+__version__ = "2.0.0"
+
 __all__ = [
+    "__version__",
     "BatchAssignment",
     "BatchPlan",
     "EpubError",

@@ -95,7 +95,12 @@ def _cmd_review(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo_root).resolve()
     source_path = resolve_input_path(args.source, repo_root)
     work_dir = Path(args.work_dir).resolve() if args.work_dir else build_work_dir(source_path, repo_root)
-    report = review_translations(work_dir, files=args.files)
+    report = review_translations(
+        work_dir,
+        files=args.files,
+        target_lang=args.lang,
+        mode=OutputMode(args.mode) if args.mode else None,
+    )
     print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
     has_errors = any(issue.severity == "error" for issue in report.issues)
     return 2 if has_errors else 0
@@ -148,10 +153,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_lint.add_argument("--mode", choices=["pure", "bilingual"], default="pure")
     p_lint.set_defaults(func=_cmd_lint)
 
-    p_rev = sub.add_parser("review", help="Extract headings with context, italic refs, and cross-file consistency issues.")
+    p_rev = sub.add_parser("review", help="Extract headings with context, italic refs, per-file lints, and cross-file consistency issues.")
     p_rev.add_argument("source", help="Source ePub path or filename in input/")
     p_rev.add_argument("--work-dir", help="Optional custom work directory")
     p_rev.add_argument("--files", nargs="+", help="Optional filter of relative paths or basenames to review")
+    p_rev.add_argument("--lang", help="Optional target language for per-file language/completeness checks")
+    p_rev.add_argument("--mode", choices=["pure", "bilingual"], default=None, help="Optional output mode for per-file checks")
     p_rev.set_defaults(func=_cmd_review)
 
     return parser

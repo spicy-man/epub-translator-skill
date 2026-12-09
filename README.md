@@ -10,17 +10,17 @@
 
 本项目将所有确定性步骤下沉为**零第三方依赖的强类型 Python CLI（`epub_translator`）+ 自动化 Linter**，并通过盲测消融实验将 Agent 指令（`AGENTS.md`）精简到最小不可约集合，让 Agent 专注于翻译质量与译风一致性：
 
-- **确定性工程逻辑全部代码化**：解包检查、DRM 检测、按角色（正文 → 注释/书目 → 内部目录）与字节/文件数分批规划、OPF 元数据更新、CSS/排版修复、打包以及全量结构校验。
+- **确定性工程逻辑全部代码化**：解包检查、DRM 检测、按角色（正文 → 注释/书目 → 内部目录及 `toc.ncx`/`toc.xhtml` 导航）与字节/文件数分批规划、OPF 元数据更新、CSS/排版修复、打包以及全量结构校验。
 - **Agent 专注翻译**：翻译前确认目标语言、输出模式（纯译文 / 双语对照）、排版优化与译风档案（`style_profile.md`），其余交给 CLI。
-- **内置审校与严格 Linter**：`review` 提取各章标题（含 `.h2title`/`.chapter-title` 等样式类段落）及上下文段落与斜体书名对照；打包时自动校验 XML 合法性、章节/标题未译、`<html lang>` 属性、OPF 元数据、跨三端目录（`toc.ncx`/`toc.xhtml`/内部目录页）一致性、注释/参考文献回引对齐、斜体书名一致性、代码块完整性以及是否误打入临时文件。
-- **支持断点续译**：已翻译章节存放在 `<work_dir>/_translated/<relative_path>`，`plan` 会自动跳过已完成章节并复用 `style_profile.md`。
+- **内置审校与严格 Linter**：`review` 提取各章标题（含 `.h2title`/`.chapter-title` 等样式类段落）及上下文段落与斜体书名对照，并支持在每轮翻译后直接对单章执行 XML 合法性、重复 `id`、代码块、`<html lang>` 与漏译校验；打包时执行全量结构、OPF 元数据、跨三端目录（`toc.ncx`/`toc.xhtml`/内部目录页）一致性、注释/参考文献回引对齐、斜体书名一致性与临时文件校验。
+- **支持可靠的断点续译**：已翻译章节存放在 `<work_dir>/_translated/<relative_path>`，`inspect` 与 `plan` 会校验已译文件是否为合法完整的 XML，自动跳过已完成章节并把中断截断的半截文件重新排入待译队列，同时复用 `style_profile.md`。
 
 ## Token 与上下文开销对比
 
 | 指标 | 重构前（纯提示词版） | 重构后（CLI + 消融验证后 `AGENTS.md`） | 降幅 |
 | --- | ---: | ---: | ---: |
-| 常驻 `AGENTS.md` | 7,336 B（74 行） | 1,309 B（6 行） | **~82.2%** |
-| 全部指令与参考文档（含 `SKILL.md`、`references/`、`rules/`） | 39,111 B（782 行） | 1,309 B（6 行） | **~96.7%** |
+| 常驻 `AGENTS.md` | 7,336 B（74 行） | 1,369 B（7 行） | **~81.3%** |
+| 全部指令与参考文档（含 `SKILL.md`、`references/`、`rules/`） | 39,111 B（782 行） | 1,369 B（7 行） | **~96.5%** |
 
 > 注：以上为指令文本本身的静态开销估算（按常见 LLM Tokenizer 换算）。实际翻译整本书时，由于主 Agent 与并行子 Agent 每轮都会携带上下文，且解包、分批、OPF 修改、CSS 修复、打包与校验全部由本地 Python CLI 一次完成，不再消耗 LLM 推理和试错轮次，**工程流程相关的额外 Token 消耗也会大幅降低**（正文翻译本身的输入/输出 Token 仍取决于原书字数）。
 
@@ -61,8 +61,8 @@ python3 -m epub_translator plan book.epub --max-workers 3 --max-files 3 --max-by
 
 # 3. （由 Agent 完成章节与目录翻译，写入 <work_dir>/_translated/<relative_path>）
 
-# 4. 提取章节标题与上下文、斜体书名及跨文件一致性问题供审校
-python3 -m epub_translator review book.epub
+# 4. 提取章节标题与上下文、斜体书名、单章结构与跨文件一致性问题供审校（大书可加 --files 指定本轮文件）
+python3 -m epub_translator review book.epub --lang zh-CN --mode pure
 
 # 5. 确定性更新 content.opf 元数据
 python3 -m epub_translator update-opf \

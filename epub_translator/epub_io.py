@@ -215,6 +215,20 @@ def locate_opf(work_dir: Path) -> Tuple[str, str]:
     raise EpubError("Invalid container.xml: no <rootfile full-path=...> found")
 
 
+def is_valid_translated_file(path: Path, *, expected_root: str) -> bool:
+    """Return True if a checkpoint file exists, is non-empty valid XML, and matches expected root tag."""
+    if not path.is_file():
+        return False
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    if not raw.strip():
+        return False
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return False
+    return root.tag.split("}", 1)[-1].lower() == expected_root
+
+
 def inspect_epub(source_path: Path, work_dir: Path) -> EpubInspection:
     work_root = unpack_epub(source_path, work_dir)
     opf_rel, content_dir = locate_opf(work_root)
@@ -231,7 +245,9 @@ def inspect_epub(source_path: Path, work_dir: Path) -> EpubInspection:
 
     manifest_by_id: Dict[str, Dict[str, str]] = {}
     toc_ncx: Optional[str] = None
+    toc_ncx_item: Optional[Dict[str, str]] = None
     toc_xhtml: Optional[str] = None
+    toc_xhtml_item: Optional[Dict[str, str]] = None
     css_files: List[str] = []
 
     for elem in root.iter():
@@ -243,17 +259,20 @@ def inspect_epub(source_path: Path, work_dir: Path) -> EpubInspection:
             if not item_id or not href:
                 continue
             rel_path = _join_epub_path(content_dir, href)
-            manifest_by_id[item_id] = {
+            item_info = {
                 "id": item_id,
                 "href": href,
                 "rel_path": rel_path,
                 "media_type": media_type,
                 "properties": props,
             }
+            manifest_by_id[item_id] = item_info
             if media_type == "application/x-dtbncx+xml":
                 toc_ncx = rel_path
+                toc_ncx_item = item_info
             if "nav" in props.split():
                 toc_xhtml = rel_path
+                toc_xhtml_item = item_info
             if media_type == "text/css":
                 css_files.append(rel_path)
 
@@ -261,6 +280,7 @@ def inspect_epub(source_path: Path, work_dir: Path) -> EpubInspection:
     spine: List[SpineItem] = []
     non_utf8_files: List[str] = []
     layout_issues: List[LayoutIssue] = []
+    invalid_translated_files: List[str] = []
 
     spine_items_raw: List[Tuple[str, Dict[str, str]]] = []
     for elem in root.iter():
@@ -276,7 +296,15 @@ def inspect_epub(source_path: Path, work_dir: Path) -> EpubInspection:
         rel_path = item["rel_path"]
         abs_path = work_root / rel_path
         size_bytes = abs_path.stat().st_size if abs_path.is_file() else 0
-        translated = (translated_root / rel_path).is_file()
+        trans_path = translated_root / rel_path
+        if trans_path.is_file():
+            if is_valid_translated_file(trans_path, expected_root="html"):
+                translated = True
+            else:
+                translated = False
+                invalid_translated_files.append(rel_path)
+        else:
+            translated = False
         role = classify_spine_role(
             rel_path=rel_path,
             abs_path=abs_path,
@@ -335,7 +363,40 @@ def inspect_epub(source_path: Path, work_dir: Path) -> EpubInspection:
                 )
             )
 
-    resumed_count = sum(1 for s in spine if s.translated)
+    spine_rel_set = {s.rel_path for s in spine}
+    nav_items: List[SpineItem] = []
+    for nav_item, expected_root in ((toc_ncx_item, "ncx"), (toc_xhtml_item, "html")):
+        if nav_item is None:
+            continue
+        nav_rel = nav_item["rel_path"]
+        if nav_rel in spine_rel_set:
+            continue
+        nav_abs = work_root / nav_rel
+        if not nav_abs.is_file():
+            continue
+        nav_trans = translated_root / nav_rel
+        if nav_trans.is_file():
+            if is_valid_translated_file(nav_trans, expected_root=expected_root):
+                nav_translated = True
+            else:
+                nav_translated = False
+                invalid_translated_files.append(nav_rel)
+        else:
+            nav_translated = False
+        nav_size = nav_abs.stat().st_size
+        nav_items.append(
+            SpineItem(
+                id=nav_item["id"],
+                href=nav_item["href"],
+                rel_path=nav_rel,
+                size_bytes=nav_size,
+                size_bucket=_classify_size(nav_size),
+                translated=nav_translated,
+                role=SpineRole.TOC,
+            )
+        )
+
+    resumed_count = sum(1 for s in spine if s.translated) + sum(1 for n in nav_items if n.translated)
     has_style_profile = (translated_root / "style_profile.md").is_file()
 
     spine_count = len(spine)
@@ -385,6 +446,8 @@ def inspect_epub(source_path: Path, work_dir: Path) -> EpubInspection:
         resumed_count=resumed_count,
         has_style_profile=has_style_profile,
         large_book=large_book,
+        nav_items=nav_items,
+        invalid_translated_files=invalid_translated_files,
     )
 
 
@@ -435,8 +498,9 @@ def plan_batches(
     max_files_per_worker: int = 3,
     max_bytes_per_worker: int = 200_000,
 ) -> BatchPlan:
-    skipped = [item.rel_path for item in inspection.spine if item.translated]
-    remaining = [item for item in inspection.spine if not item.translated]
+    all_items = list(inspection.spine) + list(inspection.nav_items)
+    skipped = [item.rel_path for item in all_items if item.translated]
+    remaining = [item for item in all_items if not item.translated]
 
     size_summary = {"small": 0, "medium": 0, "large": 0}
     for item in remaining:

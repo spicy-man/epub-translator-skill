@@ -52,8 +52,8 @@ def lint_xhtml_pair(
     orig_path: Path,
     trans_path: Path,
     rel_name: str,
-    lang_spec: LanguageSpec,
-    mode: OutputMode,
+    lang_spec: Optional[LanguageSpec] = None,
+    mode: Optional[OutputMode] = None,
     *,
     is_toc: bool = False,
 ) -> Tuple[List[LintIssue], List[LintIssue]]:
@@ -80,27 +80,28 @@ def lint_xhtml_pair(
         orig_root = None
 
     # 1. Check <html lang / xml:lang>
-    html_lang = trans_root.attrib.get("lang", "")
-    xml_lang = trans_root.attrib.get("{http://www.w3.org/XML/1998/namespace}lang", "")
-    expected_prefix = lang_spec.short_code.lower()
-    if html_lang and not html_lang.lower().startswith(expected_prefix):
-        errors.append(
-            LintIssue(
-                "error",
-                "XHTML_LANG_MISMATCH",
-                rel_name,
-                f"<html lang={html_lang!r}> does not match target language {lang_spec.bcp47!r}.",
+    if lang_spec is not None:
+        html_lang = trans_root.attrib.get("lang", "")
+        xml_lang = trans_root.attrib.get("{http://www.w3.org/XML/1998/namespace}lang", "")
+        expected_prefix = lang_spec.short_code.lower()
+        if html_lang and not html_lang.lower().startswith(expected_prefix):
+            errors.append(
+                LintIssue(
+                    "error",
+                    "XHTML_LANG_MISMATCH",
+                    rel_name,
+                    f"<html lang={html_lang!r}> does not match target language {lang_spec.bcp47!r}.",
+                )
             )
-        )
-    if xml_lang and not xml_lang.lower().startswith(expected_prefix):
-        errors.append(
-            LintIssue(
-                "error",
-                "XHTML_XMLLANG_MISMATCH",
-                rel_name,
-                f"<html xml:lang={xml_lang!r}> does not match target language {lang_spec.bcp47!r}.",
+        if xml_lang and not xml_lang.lower().startswith(expected_prefix):
+            errors.append(
+                LintIssue(
+                    "error",
+                    "XHTML_XMLLANG_MISMATCH",
+                    rel_name,
+                    f"<html xml:lang={xml_lang!r}> does not match target language {lang_spec.bcp47!r}.",
+                )
             )
-        )
 
     if orig_root is not None:
         # 2. Check <pre>/<code> preservation
@@ -164,27 +165,27 @@ def lint_xhtml_pair(
             )
 
         # 3b. Check <img alt> is not concatenating original English + CJK translation
-        orig_alts = _extract_attrs(orig_root, "alt")
-        trans_alts = _extract_attrs(trans_root, "alt")
-        for o_alt, t_alt in zip(orig_alts, trans_alts):
-            if (
-                len(o_alt) >= 6
-                and o_alt in t_alt
-                and o_alt != t_alt
-                and lang_spec.short_code in ("zh", "ja", "ko")
-                and _CJK_RE.search(t_alt)
-            ):
-                errors.append(
-                    LintIssue(
-                        "error",
-                        "IMG_ALT_BILINGUAL_CONCAT",
-                        rel_name,
-                        f"<img alt> must be translation-only, not concatenated with original: {t_alt!r}",
+        if lang_spec is not None and lang_spec.short_code in ("zh", "ja", "ko"):
+            orig_alts = _extract_attrs(orig_root, "alt")
+            trans_alts = _extract_attrs(trans_root, "alt")
+            for o_alt, t_alt in zip(orig_alts, trans_alts):
+                if (
+                    len(o_alt) >= 6
+                    and o_alt in t_alt
+                    and o_alt != t_alt
+                    and _CJK_RE.search(t_alt)
+                ):
+                    errors.append(
+                        LintIssue(
+                            "error",
+                            "IMG_ALT_BILINGUAL_CONCAT",
+                            rel_name,
+                            f"<img alt> must be translation-only, not concatenated with original: {t_alt!r}",
+                        )
                     )
-                )
 
         # 3c. Internal HTML TOC pages must not concatenate original + translation in links
-        if is_toc:
+        if is_toc and lang_spec is not None and lang_spec.short_code in ("zh", "ja", "ko"):
             o_links = _collect_toc_links_from_xhtml(orig_root, rel_name, is_nav_toc=False)
             t_links = _collect_toc_links_from_xhtml(trans_root, rel_name, is_nav_toc=False)
             for (_, _, o_txt), (_, _, t_txt) in zip(o_links, t_links):
@@ -192,7 +193,6 @@ def lint_xhtml_pair(
                     len(o_txt) >= 6
                     and o_txt in t_txt
                     and o_txt != t_txt
-                    and lang_spec.short_code in ("zh", "ja", "ko")
                     and _CJK_RE.search(t_txt)
                 ):
                     errors.append(
@@ -234,7 +234,7 @@ def lint_xhtml_pair(
                 )
 
         # 5. Completeness check for CJK target languages
-        if lang_spec.short_code in ("zh", "ja", "ko") and paragraphs:
+        if lang_spec is not None and lang_spec.short_code in ("zh", "ja", "ko") and paragraphs:
             cjk_paras = sum(1 for p in paragraphs if _CJK_RE.search(p))
             if cjk_paras == 0:
                 errors.append(
@@ -414,7 +414,7 @@ def lint_opf(
 
 
 def lint_toc_ncx(
-    orig_ncx: Path, trans_ncx: Path, lang_spec: LanguageSpec
+    orig_ncx: Path, trans_ncx: Path, lang_spec: Optional[LanguageSpec] = None
 ) -> Tuple[List[LintIssue], List[LintIssue]]:
     errors: List[LintIssue] = []
     warnings: List[LintIssue] = []
@@ -441,27 +441,27 @@ def lint_toc_ncx(
         _collect_text(e) for e in trans_root.iter() if _local(e.tag) == "text"
     ]
     # Check TOC does NOT concatenate original + translation (pure translated only!)
-    for orig_lbl, trans_lbl in zip(orig_labels, trans_labels):
-        if (
-            len(orig_lbl) >= 6
-            and orig_lbl in trans_lbl
-            and orig_lbl != trans_lbl
-            and lang_spec.short_code in ("zh", "ja", "ko")
-            and _CJK_RE.search(trans_lbl)
-        ):
-            errors.append(
-                LintIssue(
-                    "error",
-                    "TOC_BILINGUAL_CONCAT",
-                    rel,
-                    f"TOC entry must be translation-only, not concatenated with original: {trans_lbl!r}",
+    if lang_spec is not None and lang_spec.short_code in ("zh", "ja", "ko"):
+        for orig_lbl, trans_lbl in zip(orig_labels, trans_labels):
+            if (
+                len(orig_lbl) >= 6
+                and orig_lbl in trans_lbl
+                and orig_lbl != trans_lbl
+                and _CJK_RE.search(trans_lbl)
+            ):
+                errors.append(
+                    LintIssue(
+                        "error",
+                        "TOC_BILINGUAL_CONCAT",
+                        rel,
+                        f"TOC entry must be translation-only, not concatenated with original: {trans_lbl!r}",
+                    )
                 )
-            )
     return errors, warnings
 
 
 def lint_toc_xhtml(
-    orig_toc: Path, trans_toc: Path, lang_spec: LanguageSpec
+    orig_toc: Path, trans_toc: Path, lang_spec: Optional[LanguageSpec] = None
 ) -> Tuple[List[LintIssue], List[LintIssue]]:
     errors: List[LintIssue] = []
     warnings: List[LintIssue] = []
@@ -504,22 +504,22 @@ def lint_toc_xhtml(
         )
 
     # toc entries must not concatenate original English + translation
-    for o_txt, t_txt in zip(_nav_texts(orig_root, "toc"), _nav_texts(trans_root, "toc")):
-        if (
-            len(o_txt) >= 6
-            and o_txt in t_txt
-            and o_txt != t_txt
-            and lang_spec.short_code in ("zh", "ja", "ko")
-            and _CJK_RE.search(t_txt)
-        ):
-            errors.append(
-                LintIssue(
-                    "error",
-                    "TOC_BILINGUAL_CONCAT",
-                    rel,
-                    f"TOC nav entry must be translation-only, not concatenated: {t_txt!r}",
+    if lang_spec is not None and lang_spec.short_code in ("zh", "ja", "ko"):
+        for o_txt, t_txt in zip(_nav_texts(orig_root, "toc"), _nav_texts(trans_root, "toc")):
+            if (
+                len(o_txt) >= 6
+                and o_txt in t_txt
+                and o_txt != t_txt
+                and _CJK_RE.search(t_txt)
+            ):
+                errors.append(
+                    LintIssue(
+                        "error",
+                        "TOC_BILINGUAL_CONCAT",
+                        rel,
+                        f"TOC nav entry must be translation-only, not concatenated: {t_txt!r}",
+                    )
                 )
-            )
 
     return errors, warnings
 

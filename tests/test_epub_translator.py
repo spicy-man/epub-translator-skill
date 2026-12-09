@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
+from epub_translator.cli import main as cli_main
 from epub_translator.epub_io import DC_NS, classify_spine_role, inspect_epub, plan_batches
 from epub_translator.linter import lint_epub
 from epub_translator.naming import (
@@ -96,17 +99,20 @@ class TestInspectionAndPlanning(unittest.TestCase):
             info = inspect_epub(epub, work)
             plan = plan_batches(info)
             self.assertEqual(plan.mode, "parallel")
-            self.assertEqual(plan.remaining_count, 2)
+            self.assertEqual(plan.phase, "body")
+            self.assertEqual(plan.remaining_count, 4)
             self.assertEqual(len(plan.round_assignments), 2)
+            self.assertEqual(plan.phase_deferred_files, ["OEBPS/toc.ncx", "OEBPS/toc.xhtml"])
 
-            # Mark ch01 translated -> only 1 remaining -> direct mode
+            # Mark ch01 translated -> only 1 body remaining -> direct mode
             cp = work / "_translated" / "OEBPS" / "Text" / "ch01.xhtml"
             cp.parent.mkdir(parents=True, exist_ok=True)
             cp.write_text("<html/>", encoding="utf-8")
             info2 = inspect_epub(epub, work)
             plan2 = plan_batches(info2)
             self.assertEqual(plan2.mode, "direct")
-            self.assertEqual(plan2.remaining_count, 1)
+            self.assertEqual(plan2.phase, "body")
+            self.assertEqual(plan2.remaining_count, 3)
             self.assertEqual(plan2.skipped_files, ["OEBPS/Text/ch01.xhtml"])
 
     def test_inspect_detects_large_book_and_oversized_chapters(self) -> None:
@@ -190,6 +196,76 @@ class TestInspectionAndPlanning(unittest.TestCase):
                 classify_spine_role("index_split_011.html", calibre, 8, 10, None, {}),
                 SpineRole.BODY,
             )
+
+    def test_inspect_and_plan_requeue_corrupted_checkpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "_work" / "book"
+            epub = create_sample_epub(root / "book.epub")
+            inspect_epub(epub, work)
+
+            t_root = work / "_translated" / "OEBPS"
+            (t_root / "Text").mkdir(parents=True, exist_ok=True)
+            # Valid chapter stub
+            (t_root / "Text" / "ch01.xhtml").write_text(
+                '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>好</p></body></html>',
+                encoding="utf-8",
+            )
+            # Truncated XHTML (missing closing tags) & malformed toc.ncx
+            (t_root / "Text" / "ch02.xhtml").write_text(
+                '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>写到一半',
+                encoding="utf-8",
+            )
+            (t_root / "toc.ncx").write_text("<ncx><navMap>", encoding="utf-8")
+
+            info = inspect_epub(epub, work)
+            by_rel = {item.rel_path: item for item in info.spine + info.nav_items}
+            self.assertTrue(by_rel["OEBPS/Text/ch01.xhtml"].translated)
+            self.assertFalse(by_rel["OEBPS/Text/ch02.xhtml"].translated)
+            self.assertFalse(by_rel["OEBPS/toc.ncx"].translated)
+            self.assertEqual(
+                set(info.invalid_translated_files),
+                {"OEBPS/Text/ch02.xhtml", "OEBPS/toc.ncx"},
+            )
+
+            plan = plan_batches(info)
+            self.assertEqual(plan.phase, "body")
+            self.assertEqual(plan.skipped_files, ["OEBPS/Text/ch01.xhtml"])
+            self.assertEqual(plan.round_assignments[0].files, ["OEBPS/Text/ch02.xhtml"])
+            self.assertIn("OEBPS/toc.ncx", plan.phase_deferred_files)
+
+    def test_plan_schedules_non_spine_toc_files_before_done(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "_work" / "book"
+            epub = create_sample_epub(root / "book.epub")
+            inspect_epub(epub, work)
+
+            t_root = work / "_translated" / "OEBPS"
+            (t_root / "Text").mkdir(parents=True, exist_ok=True)
+            for name in ("ch01.xhtml", "ch02.xhtml"):
+                (t_root / "Text" / name).write_text(
+                    '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>译文</p></body></html>',
+                    encoding="utf-8",
+                )
+
+            plan_toc = plan_batches(inspect_epub(epub, work))
+            self.assertEqual(plan_toc.phase, "toc")
+            self.assertEqual(plan_toc.mode, "parallel")
+            scheduled = {f for a in plan_toc.round_assignments for f in a.files}
+            self.assertEqual(scheduled, {"OEBPS/toc.ncx", "OEBPS/toc.xhtml"})
+
+            (t_root / "toc.ncx").write_text(
+                '<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/"><navMap/></ncx>',
+                encoding="utf-8",
+            )
+            (t_root / "toc.xhtml").write_text(
+                '<html xmlns="http://www.w3.org/1999/xhtml"><body/></html>',
+                encoding="utf-8",
+            )
+            plan_done = plan_batches(inspect_epub(epub, work))
+            self.assertEqual(plan_done.phase, "done")
+            self.assertEqual(plan_done.mode, "none")
 
 
 class TestTransformsAndLinter(unittest.TestCase):
@@ -751,26 +827,37 @@ class TestReviewAndCrossFileConsistency(unittest.TestCase):
             self.assertEqual(assigned1, {"OEBPS/Text/index_split_000.xhtml", "OEBPS/Text/ch01.xhtml"})
             self.assertEqual(
                 plan1.phase_deferred_files,
-                ["OEBPS/Text/sources.xhtml", "OEBPS/Text/contents.xhtml"],
+                ["OEBPS/Text/sources.xhtml", "OEBPS/Text/contents.xhtml", "OEBPS/toc.ncx", "OEBPS/toc.xhtml"],
             )
 
-            # Mark body translated -> Phase 2: backmatter (contents.xhtml still deferred)
+            # Mark body translated -> Phase 2: backmatter (TOC files still deferred)
             self._write_rich_translations(work)
             (work / "_translated" / "OEBPS" / "Text" / "sources.xhtml").unlink()
             (work / "_translated" / "OEBPS" / "Text" / "contents.xhtml").unlink()
+            (work / "_translated" / "OEBPS" / "toc.ncx").unlink()
+            (work / "_translated" / "OEBPS" / "toc.xhtml").unlink()
             plan2 = plan_batches(inspect_epub(src, work))
             self.assertEqual(plan2.phase, "backmatter")
             self.assertEqual(plan2.mode, "direct")
             self.assertEqual(plan2.round_assignments[0].files, ["OEBPS/Text/sources.xhtml"])
-            self.assertEqual(plan2.phase_deferred_files, ["OEBPS/Text/contents.xhtml"])
+            self.assertEqual(
+                plan2.phase_deferred_files,
+                ["OEBPS/Text/contents.xhtml", "OEBPS/toc.ncx", "OEBPS/toc.xhtml"],
+            )
 
-            # Mark backmatter translated -> Phase 3: toc
+            # Mark backmatter translated -> Phase 3: toc (internal HTML TOC + toc.ncx + toc.xhtml)
             self._write_rich_translations(work)
             (work / "_translated" / "OEBPS" / "Text" / "contents.xhtml").unlink()
+            (work / "_translated" / "OEBPS" / "toc.ncx").unlink()
+            (work / "_translated" / "OEBPS" / "toc.xhtml").unlink()
             plan3 = plan_batches(inspect_epub(src, work))
             self.assertEqual(plan3.phase, "toc")
-            self.assertEqual(plan3.mode, "direct")
-            self.assertEqual(plan3.round_assignments[0].files, ["OEBPS/Text/contents.xhtml"])
+            self.assertEqual(plan3.mode, "parallel")
+            toc_scheduled = {f for a in plan3.round_assignments for f in a.files}
+            self.assertEqual(
+                toc_scheduled,
+                {"OEBPS/Text/contents.xhtml", "OEBPS/toc.ncx", "OEBPS/toc.xhtml"},
+            )
             self.assertEqual(plan3.phase_deferred_files, [])
 
             # Mark all translated -> done
@@ -908,6 +995,127 @@ class TestReviewAndCrossFileConsistency(unittest.TestCase):
             report = lint_epub(src, out, "zh-CN", OutputMode.PURE)
             self.assertTrue(report.ok)
             self.assertIn("ITALIC_MARKUP_DROPPED", {w.code for w in report.warnings})
+
+    def test_review_catches_per_file_lint_errors_before_packaging(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = create_sample_epub(root / "input" / "EarlyReview.epub")
+            work = root / "_work" / "EarlyReview_translation_work"
+            inspect_epub(src, work)
+
+            t_root = work / "_translated" / "OEBPS"
+            (t_root / "Text").mkdir(parents=True, exist_ok=True)
+            # ch01: code modified + duplicate id + lang mismatch + img alt concat + untranslated paragraph
+            (t_root / "Text" / "ch01.xhtml").write_text(
+                """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">
+<head><title>Ch1</title><link rel="stylesheet" type="text/css" href="../Styles/main.css"/></head>
+<body>
+  <h1 id="top">第一章：可执行规则</h1>
+  <p id="top">这是一个足够长的中文翻译段落，用于验证局部未译检查。</p>
+  <p>This second paragraph still remains completely untranslated in English with many words here.</p>
+  <pre><code>def 已改动(): pass</code></pre>
+  <p><img src="../Images/fig1.png" alt="流水线图 Architecture diagram of the pipeline"/></p>
+</body>
+</html>
+""",
+                encoding="utf-8",
+            )
+            # ch02: truncated malformed XML; toc.ncx: malformed XML
+            (t_root / "Text" / "ch02.xhtml").write_text(
+                '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>半截',
+                encoding="utf-8",
+            )
+            (t_root / "toc.ncx").write_text("<ncx><navMap>", encoding="utf-8")
+
+            # Without target_lang/mode: catches structural/XML/ID/code/NCX errors
+            report_struct = review_translations(work)
+            codes_struct = {i.code for i in report_struct.issues}
+            self.assertIn("CODE_BLOCK_MODIFIED", codes_struct)
+            self.assertIn("DUPLICATE_HTML_ID", codes_struct)
+            self.assertIn("XHTML_TRUNCATED", codes_struct)
+            self.assertIn("XHTML_INVALID_XML", codes_struct)
+            self.assertIn("NCX_INVALID_XML", codes_struct)
+
+            # With target_lang + PURE mode scoped to ch01.xhtml
+            report_pure = review_translations(
+                work, files=["ch01.xhtml"], target_lang="zh-CN", mode=OutputMode.PURE
+            )
+            codes_pure = {i.code for i in report_pure.issues}
+            self.assertIn("XHTML_LANG_MISMATCH", codes_pure)
+            self.assertIn("IMG_ALT_BILINGUAL_CONCAT", codes_pure)
+            self.assertIn("PARTIAL_UNTRANSLATED_PARAGRAPHS", codes_pure)
+            self.assertNotIn("XHTML_INVALID_XML", codes_pure)
+
+            # With target_lang + BILINGUAL mode scoped to ch01.xhtml
+            report_bi = review_translations(
+                work, files=["ch01.xhtml"], target_lang="zh-CN", mode=OutputMode.BILINGUAL
+            )
+            self.assertIn("BILINGUAL_MISSING_CLASS", {i.code for i in report_bi.issues})
+
+    def test_cli_review_exit_codes_with_lang_and_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = create_rich_epub(root / "input" / "CliReview.epub")
+            work = root / "_work" / "CliReview_translation_work"
+            inspect_epub(src, work)
+
+            t_root = work / "_translated" / "OEBPS"
+            (t_root / "Text").mkdir(parents=True, exist_ok=True)
+            (t_root / "Text" / "ch01.xhtml").write_text(
+                """<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">
+<head><title>Ch1</title><link rel="stylesheet" type="text/css" href="../Styles/main.css"/></head>
+<body>
+  <h1 id="tigers">追逐纸老虎</h1>
+  <p>监管者多年来一直在追逐毫无威慑力的稻草人。</p>
+  <p class="h2title">机房里视而不见的灰犀牛</p>
+  <p>人人都避而不谈核心路由器的单点故障。</p>
+</body>
+</html>
+""",
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_err = cli_main(
+                    [
+                        "--repo-root",
+                        str(root),
+                        "review",
+                        str(src),
+                        "--files",
+                        "ch01.xhtml",
+                        "--lang",
+                        "zh-CN",
+                        "--mode",
+                        "pure",
+                    ]
+                )
+            self.assertEqual(rc_err, 2)
+
+            ch1_path = t_root / "Text" / "ch01.xhtml"
+            ch1_path.write_text(
+                ch1_path.read_text(encoding="utf-8").replace(
+                    'xml:lang="en" lang="en"', 'xml:lang="zh-CN" lang="zh-CN"'
+                ),
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_ok = cli_main(
+                    [
+                        "--repo-root",
+                        str(root),
+                        "review",
+                        str(src),
+                        "--files",
+                        "ch01.xhtml",
+                        "--lang",
+                        "zh-CN",
+                        "--mode",
+                        "pure",
+                    ]
+                )
+            self.assertEqual(rc_ok, 0)
 
 
 if __name__ == "__main__":

@@ -9,11 +9,13 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 from .epub_io import classify_spine_role, locate_opf, parse_guide_roles
+from .naming import normalize_language
 from .types import (
     FileReview,
     HeadingEntry,
     ItalicVariant,
     LintIssue,
+    OutputMode,
     ReviewReport,
     SpineRole,
 )
@@ -641,10 +643,25 @@ def analyze_cross_file_consistency(
     return issues, heading_index, italic_refs
 
 
-def review_translations(work_dir: Path, files: Optional[List[str]] = None) -> ReviewReport:
+def _matches_filter(rel: str, filter_set: Optional[Set[str]]) -> bool:
+    if filter_set is None:
+        return True
+    return rel in filter_set or posixpath.basename(rel) in filter_set
+
+
+def review_translations(
+    work_dir: Path,
+    files: Optional[List[str]] = None,
+    *,
+    target_lang: Optional[str] = None,
+    mode: Optional[OutputMode] = None,
+) -> ReviewReport:
     """Inspect translated chapters in _translated/ and emit headings, context, and issues."""
+    from .linter import lint_toc_ncx, lint_toc_xhtml, lint_xhtml_pair
+
     work_root = work_dir.resolve()
     translated_root = work_root / "_translated"
+    lang_spec = normalize_language(target_lang) if target_lang else None
     opf_rel, content_dir = locate_opf(work_root)
     opf_root = ET.parse(work_root / opf_rel).getroot()
     guide_roles = parse_guide_roles(opf_root, content_dir)
@@ -687,14 +704,55 @@ def review_translations(work_dir: Path, files: Optional[List[str]] = None) -> Re
         )
         spine_roles.append((rel, role))
 
+    bilingual_flag = (mode == OutputMode.BILINGUAL) if mode is not None else None
+    check_untranslated = (
+        True
+        if lang_spec is None
+        else (lang_spec.short_code in ("zh", "ja", "ko") and mode != OutputMode.BILINGUAL)
+    )
     issues, heading_index, italic_refs = analyze_cross_file_consistency(
         orig_dir=work_root,
         trans_dir=translated_root,
         spine_roles=spine_roles,
         toc_ncx=toc_ncx,
         toc_xhtml=toc_xhtml,
-        check_untranslated_headings=True,
+        check_untranslated_headings=check_untranslated,
+        bilingual=bilingual_flag,
     )
+
+    filter_set = set(files) if files else None
+    for rel, role in spine_roles:
+        if rel == toc_xhtml or not _matches_filter(rel, filter_set):
+            continue
+        orig_abs = work_root / rel
+        trans_abs = translated_root / rel
+        if orig_abs.is_file() and trans_abs.is_file():
+            errs, warns = lint_xhtml_pair(
+                orig_abs,
+                trans_abs,
+                rel,
+                lang_spec,
+                mode,
+                is_toc=(role == SpineRole.TOC),
+            )
+            issues.extend(errs)
+            issues.extend(warns)
+
+    if toc_ncx and _matches_filter(toc_ncx, filter_set):
+        orig_ncx = work_root / toc_ncx
+        trans_ncx = translated_root / toc_ncx
+        if orig_ncx.is_file() and trans_ncx.is_file():
+            errs, warns = lint_toc_ncx(orig_ncx, trans_ncx, lang_spec)
+            issues.extend(errs)
+            issues.extend(warns)
+
+    if toc_xhtml and _matches_filter(toc_xhtml, filter_set):
+        orig_toc = work_root / toc_xhtml
+        trans_toc = translated_root / toc_xhtml
+        if orig_toc.is_file() and trans_toc.is_file():
+            errs, warns = lint_toc_xhtml(orig_toc, trans_toc, lang_spec)
+            issues.extend(errs)
+            issues.extend(warns)
 
     body_title_map: Dict[str, List[Dict[str, str]]] = {}
     for rel, role in spine_roles:
@@ -708,15 +766,12 @@ def review_translations(work_dir: Path, files: Optional[List[str]] = None) -> Re
                 for o_h, t_h in heading_index[rel]
             ]
 
-    filter_set = set(files) if files else None
     reviewed_files: List[FileReview] = []
     for rel, role in spine_roles:
         if not (translated_root / rel).is_file():
             continue
-        if filter_set is not None:
-            base = posixpath.basename(rel)
-            if rel not in filter_set and base not in filter_set:
-                continue
+        if not _matches_filter(rel, filter_set):
+            continue
         pairs = heading_index.get(rel, [])
         if role == SpineRole.TOC and not pairs:
             try:
