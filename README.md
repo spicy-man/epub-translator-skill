@@ -17,16 +17,16 @@
 
 ## Token 与上下文开销对比
 
-| 指标 | 重构前（纯提示词版） | 重构后（CLI + 精简 `AGENTS.md`） | 降幅 |
+| 指标 | 重构前（纯提示词版） | 重构后（CLI + 消融验证后 `AGENTS.md`） | 降幅 |
 | --- | ---: | ---: | ---: |
-| 常驻 `AGENTS.md` | 5,784 B（74 行，约 1.5k–2.0k tokens） | 677 B（6 行，约 160 tokens） | **~88%–90%** |
-| 全部指令与参考文档（含 `SKILL.md`、`references/`、`rules/`） | 37,559 B（782 行，约 9.5k–10.5k tokens） | 677 B（6 行，约 160 tokens） | **98.2%** |
+| 常驻 `AGENTS.md` | 7,336 B（74 行） | 1,309 B（6 行） | **~82.2%** |
+| 全部指令与参考文档（含 `SKILL.md`、`references/`、`rules/`） | 39,111 B（782 行） | 1,309 B（6 行） | **~96.7%** |
 
 > 注：以上为指令文本本身的静态开销估算（按常见 LLM Tokenizer 换算）。实际翻译整本书时，由于主 Agent 与并行子 Agent 每轮都会携带上下文，且解包、分批、OPF 修改、CSS 修复、打包与校验全部由本地 Python CLI 一次完成，不再消耗 LLM 推理和试错轮次，**工程流程相关的额外 Token 消耗也会大幅降低**（正文翻译本身的输入/输出 Token 仍取决于原书字数）。
 
 ## 环境要求
 
-- Python 3.11+（仅使用标准库，无需安装额外依赖）
+- Python 3.9+（仅使用标准库，无需安装额外依赖；CI 在 Python 3.11 下验证）
 
 ## 快速开始
 
@@ -66,7 +66,7 @@ python3 -m epub_translator review book.epub
 
 # 5. 确定性更新 content.opf 元数据
 python3 -m epub_translator update-opf \
-  --work-dir _translation_work/<book> \
+  --work-dir _work/<book>_translation_work \
   --lang zh-CN \
   --mode pure \
   --title "译文书名"
