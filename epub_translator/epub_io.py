@@ -15,6 +15,7 @@ from .types import (
     EpubError,
     EpubInspection,
     EpubMetadata,
+    LargeBookInfo,
     LayoutIssue,
     SpineItem,
     SpineRole,
@@ -49,7 +50,10 @@ _BACKMATTER_STEM_RE = re.compile(
     r"(?:^|[-_.])(?:notes?|endnotes?|footnotes?|sources?|biblio(?:graphy)?|references?|works[-_]?cited|further[-_]?reading)(?:[-_.]?\d*)$",
     re.IGNORECASE,
 )
-_INDEX_STEM_RE = re.compile(r"(?:^|[-_.])index\d*$", re.IGNORECASE)
+_INDEX_STEM_RE = re.compile(r"(?:^|[-_.])index[a-z0-9]*$", re.IGNORECASE)
+LARGE_BOOK_SPINE_THRESHOLD = 30
+LARGE_BOOK_BYTES_THRESHOLD = 1_500_000
+OVERSIZED_CHAPTER_BYTES = 200_000
 _BACKMATTER_EPUB_TYPES = {
     "notes",
     "endnotes",
@@ -110,11 +114,11 @@ def classify_spine_role(
 
     if guide_type in {"notes", "bibliography", "index", "glossary", "endnotes"}:
         return SpineRole.BACKMATTER
-    if _BACKMATTER_STEM_RE.match(stem):
+    if _BACKMATTER_STEM_RE.search(stem):
         return SpineRole.BACKMATTER
 
     # Avoid matching Calibre's index_split_* body files.
-    if not stem.lower().startswith("index_split") and _INDEX_STEM_RE.match(stem):
+    if not stem.lower().startswith("index_split") and _INDEX_STEM_RE.search(stem):
         if spine_index > 0 and spine_index >= spine_total // 2:
             return SpineRole.BACKMATTER
         if xhtml_root is not None:
@@ -334,6 +338,37 @@ def inspect_epub(source_path: Path, work_dir: Path) -> EpubInspection:
     resumed_count = sum(1 for s in spine if s.translated)
     has_style_profile = (translated_root / "style_profile.md").is_file()
 
+    spine_count = len(spine)
+    total_xhtml_bytes = sum(s.size_bytes for s in spine)
+    oversized_files = [s.rel_path for s in spine if s.size_bytes > OVERSIZED_CHAPTER_BYTES]
+    is_large_book = (
+        spine_count >= LARGE_BOOK_SPINE_THRESHOLD
+        or total_xhtml_bytes >= LARGE_BOOK_BYTES_THRESHOLD
+        or bool(oversized_files)
+    )
+    recommended_max_workers = 6 if is_large_book else 3
+    recommendations: List[str] = []
+    if is_large_book:
+        recommendations.extend(
+            [
+                "Use higher parallelism: python3 -m epub_translator plan <source> --max-workers 6",
+                "Add a short key-term glossary to <work_dir>/_translated/style_profile.md",
+                "Run python3 -m epub_translator review <source> --files <round_files> per round to avoid oversized full-book review output",
+            ]
+        )
+        if oversized_files:
+            recommendations.append(
+                "Write >200KB chapters in chunks (append mode) to avoid output truncation"
+            )
+    large_book = LargeBookInfo(
+        is_large_book=is_large_book,
+        spine_count=spine_count,
+        total_xhtml_bytes=total_xhtml_bytes,
+        oversized_files=oversized_files,
+        recommended_max_workers=recommended_max_workers,
+        recommendations=recommendations,
+    )
+
     return EpubInspection(
         source_path=str(source_path.resolve()),
         work_dir=str(work_root),
@@ -349,6 +384,7 @@ def inspect_epub(source_path: Path, work_dir: Path) -> EpubInspection:
         layout_issues=layout_issues,
         resumed_count=resumed_count,
         has_style_profile=has_style_profile,
+        large_book=large_book,
     )
 
 

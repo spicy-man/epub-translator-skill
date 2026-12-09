@@ -61,6 +61,16 @@ class SpineItem:
 
 
 @dataclass
+class LargeBookInfo:
+    is_large_book: bool
+    spine_count: int
+    total_xhtml_bytes: int
+    oversized_files: List[str] = field(default_factory=list)
+    recommended_max_workers: int = 3
+    recommendations: List[str] = field(default_factory=list)
+
+
+@dataclass
 class EpubInspection:
     source_path: str
     work_dir: str
@@ -76,6 +86,7 @@ class EpubInspection:
     layout_issues: List[LayoutIssue]
     resumed_count: int
     has_style_profile: bool
+    large_book: LargeBookInfo = field(default_factory=lambda: LargeBookInfo(False, 0, 0))
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

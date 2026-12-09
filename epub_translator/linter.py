@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import posixpath
 import re
 import tempfile
@@ -132,6 +133,36 @@ def lint_xhtml_pair(
                     )
                 )
 
+        # 3a. Check id preservation and prevent duplicate ids introduced by bilingual cloning
+        orig_ids = [v for v in _extract_attrs(orig_root, "id") if v]
+        trans_ids = [v for v in _extract_attrs(trans_root, "id") if v]
+        missing_ids = set(orig_ids) - set(trans_ids)
+        if missing_ids:
+            errors.append(
+                LintIssue(
+                    "error",
+                    "ATTR_ID_MODIFIED",
+                    rel_name,
+                    f"Original id attribute value(s) missing/modified: {sorted(missing_ids)[:5]}",
+                )
+            )
+        orig_id_counts = Counter(orig_ids)
+        trans_id_counts = Counter(trans_ids)
+        new_dups = [
+            ident
+            for ident, cnt in trans_id_counts.items()
+            if cnt > 1 and orig_id_counts.get(ident, 0) <= 1
+        ]
+        if new_dups:
+            errors.append(
+                LintIssue(
+                    "error",
+                    "DUPLICATE_HTML_ID",
+                    rel_name,
+                    f"Duplicate id attribute(s) introduced in translated XHTML (do not duplicate id on bilingual copies): {sorted(new_dups)[:5]}",
+                )
+            )
+
         # 3b. Check <img alt> is not concatenating original English + CJK translation
         orig_alts = _extract_attrs(orig_root, "alt")
         trans_alts = _extract_attrs(trans_root, "alt")
@@ -198,7 +229,7 @@ def lint_xhtml_pair(
                         "error",
                         "BILINGUAL_MISSING_CLASS",
                         rel_name,
-                        'Bilingual mode requires translated blocks with class="translated".',
+                        'Bilingual mode requires each translated block placed right after the original with class="translated" (without duplicating id attributes).',
                     )
                 )
 

@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
-from epub_translator.epub_io import DC_NS, inspect_epub, plan_batches
+from epub_translator.epub_io import DC_NS, classify_spine_role, inspect_epub, plan_batches
 from epub_translator.linter import lint_epub
 from epub_translator.naming import (
     build_output_path,
@@ -20,7 +20,7 @@ from epub_translator.naming import (
 from epub_translator.review import review_translations
 from epub_translator.transforms import package_epub, update_opf_metadata
 from epub_translator.types import EpubError, OutputMode, SpineRole
-from tests.fixtures import create_rich_epub, create_sample_epub
+from tests.fixtures import _write_epub, create_rich_epub, create_sample_epub
 
 
 class TestNaming(unittest.TestCase):
@@ -108,6 +108,88 @@ class TestInspectionAndPlanning(unittest.TestCase):
             self.assertEqual(plan2.mode, "direct")
             self.assertEqual(plan2.remaining_count, 1)
             self.assertEqual(plan2.skipped_files, ["OEBPS/Text/ch01.xhtml"])
+
+    def test_inspect_detects_large_book_and_oversized_chapters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            small_epub = create_sample_epub(root / "small.epub")
+            small_info = inspect_epub(small_epub, root / "_work" / "small")
+            self.assertFalse(small_info.large_book.is_large_book)
+            self.assertEqual(small_info.large_book.recommended_max_workers, 3)
+            self.assertEqual(small_info.large_book.oversized_files, [])
+
+            # >=30 spine files triggers large_book
+            files_30 = {
+                "META-INF/container.xml": (
+                    '<?xml version="1.0" encoding="UTF-8"?>\n'
+                    '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                    '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'
+                ),
+            }
+            manifest_items = []
+            spine_items = []
+            for idx in range(1, 31):
+                cid = f"ch{idx:02d}"
+                href = f"Text/{cid}.xhtml"
+                manifest_items.append(f'<item id="{cid}" href="{href}" media-type="application/xhtml+xml"/>')
+                spine_items.append(f'<itemref idref="{cid}"/>')
+                files_30[f"OEBPS/{href}"] = (
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Short chapter.</p></body></html>'
+                )
+            files_30["OEBPS/content.opf"] = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">'
+                '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">u1</dc:identifier>'
+                '<dc:title>Large</dc:title><dc:language>en</dc:language></metadata>'
+                f'<manifest>{"".join(manifest_items)}</manifest><spine>{"".join(spine_items)}</spine></package>'
+            )
+            epub_30 = _write_epub(root / "many.epub", files_30)
+            info_30 = inspect_epub(epub_30, root / "_work" / "many")
+            self.assertTrue(info_30.large_book.is_large_book)
+            self.assertEqual(info_30.large_book.spine_count, 30)
+            self.assertEqual(info_30.large_book.recommended_max_workers, 6)
+            self.assertTrue(any("--max-workers 6" in r for r in info_30.large_book.recommendations))
+
+            # >200KB single chapter triggers oversized_files + large_book
+            big_text = ("Long analytical paragraph for testing oversized chapters. " * 4000)
+            files_over = {
+                "META-INF/container.xml": files_30["META-INF/container.xml"],
+                "OEBPS/content.opf": (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">'
+                    '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">u2</dc:identifier>'
+                    '<dc:title>Oversized</dc:title><dc:language>en</dc:language></metadata>'
+                    '<manifest><item id="c1" href="Text/big.xhtml" media-type="application/xhtml+xml"/></manifest>'
+                    '<spine><itemref idref="c1"/></spine></package>'
+                ),
+                "OEBPS/Text/big.xhtml": (
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    f'<html xmlns="http://www.w3.org/1999/xhtml"><body><p>{big_text}</p></body></html>'
+                ),
+            }
+            epub_over = _write_epub(root / "over.epub", files_over)
+            info_over = inspect_epub(epub_over, root / "_work" / "over")
+            self.assertTrue(info_over.large_book.is_large_book)
+            self.assertEqual(info_over.large_book.oversized_files, ["OEBPS/Text/big.xhtml"])
+            self.assertTrue(any("chunks" in r for r in info_over.large_book.recommendations))
+
+    def test_index_suffix_variant_classified_as_backmatter_not_calibre_split(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            idx_k = root / "39-indexK.xhtml"
+            idx_k.write_text('<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Index</h1></body></html>', encoding="utf-8")
+            calibre = root / "index_split_011.html"
+            calibre.write_text('<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter 5</h1></body></html>', encoding="utf-8")
+
+            self.assertEqual(
+                classify_spine_role("OEBPS/Book2/39-indexK.xhtml", idx_k, 8, 10, None, {}),
+                SpineRole.BACKMATTER,
+            )
+            self.assertEqual(
+                classify_spine_role("index_split_011.html", calibre, 8, 10, None, {}),
+                SpineRole.BODY,
+            )
 
 
 class TestTransformsAndLinter(unittest.TestCase):
@@ -324,6 +406,64 @@ class TestTransformsAndLinter(unittest.TestCase):
             codes = {e.code for e in report.errors}
             self.assertIn("TOC_BILINGUAL_CONCAT", codes)
             self.assertIn("TOC_PAGELIST_MODIFIED", codes)
+
+    def test_linter_catches_duplicate_and_missing_html_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = create_sample_epub(root / "input" / "Ids.epub")
+            work = root / "_work" / "Ids_translation_work"
+            inspect_epub(src, work)
+            self._populate_translated_pure(work)
+
+            # 1) Bilingual clone duplicating id="top" triggers DUPLICATE_HTML_ID
+            ch1_path = work / "_translated" / "OEBPS" / "Text" / "ch01.xhtml"
+            ch1_text = ch1_path.read_text(encoding="utf-8")
+            ch1_dup = ch1_text.replace(
+                '<h1 id="top">第一章：可执行规则</h1>',
+                '<h1 id="top">Chapter 1: Executable Rules</h1>\n  <h1 id="top" class="translated">第一章：可执行规则</h1>',
+            )
+            ch1_path.write_text(ch1_dup, encoding="utf-8")
+
+            # 2) Dropping original id in ch02 triggers ATTR_ID_MODIFIED
+            ch2_path = work / "_translated" / "OEBPS" / "Text" / "ch02.xhtml"
+            ch2_orig = work / "OEBPS" / "Text" / "ch02.xhtml"
+            ch2_orig.write_text(
+                ch2_orig.read_text(encoding="utf-8").replace("<p>", '<p id="keep-me">', 1),
+                encoding="utf-8",
+            )
+            # Repack source epub with modified ch02 containing id="keep-me" and duplicate pre-existing id="src-dup"
+            with zipfile.ZipFile(src, "r") as zin:
+                src_files = {name: zin.read(name).decode("utf-8", errors="replace") for name in zin.namelist() if name != "mimetype"}
+            src_files["OEBPS/Text/ch02.xhtml"] = (
+                src_files["OEBPS/Text/ch02.xhtml"]
+                .replace("<p>", '<p id="keep-me">', 1)
+                .replace("</body>", '<p id="src-dup">A</p><p id="src-dup">B</p></body>')
+            )
+            _write_epub(src, src_files)
+            ch2_path.write_text(
+                ch2_path.read_text(encoding="utf-8").replace(
+                    "</body>", '<p id="src-dup">甲</p><p id="src-dup">乙</p></body>'
+                ),
+                encoding="utf-8",
+            )
+
+            update_opf_metadata(
+                opf_src=work / "OEBPS" / "content.opf",
+                opf_dst=work / "_translated" / "OEBPS" / "content.opf",
+                target_lang="zh-CN",
+                mode=OutputMode.BILINGUAL,
+                translated_title="编号测试",
+                translated_description="测试。",
+            )
+            out = package_epub(work, src, "zh-CN", OutputMode.BILINGUAL, root / "output")
+            report = lint_epub(src, out, "zh-CN", OutputMode.BILINGUAL)
+            self.assertFalse(report.ok)
+            codes = {e.code for e in report.errors}
+            self.assertIn("DUPLICATE_HTML_ID", codes)
+            self.assertIn("ATTR_ID_MODIFIED", codes)
+            # Pre-existing duplicate id="src-dup" in source must NOT trigger DUPLICATE_HTML_ID
+            dup_msgs = [e.message for e in report.errors if e.code == "DUPLICATE_HTML_ID"]
+            self.assertTrue(all("src-dup" not in m for m in dup_msgs))
 
     def test_bilingual_without_css_preserves_opf_creator_attributes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -102,7 +102,10 @@ def _cmd_review(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="epub_translator", description="Typed ePub translation toolkit & linter.")
+    parser = argparse.ArgumentParser(
+        prog="epub_translator",
+        description="Typed ePub translation toolkit & linter. Write translated chapters/TOC under <work_dir>/_translated/<relative_path>.",
+    )
     parser.add_argument("--repo-root", default=".", help="Workspace root directory (default: .)")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -111,7 +114,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins.add_argument("--work-dir", help="Optional custom work directory")
     p_ins.set_defaults(func=_cmd_inspect)
 
-    p_plan = sub.add_parser("plan", help="Compute size-aware parallel batch assignments for untranslated chapters.")
+    p_plan = sub.add_parser("plan", help="Compute phased (body -> backmatter -> toc) parallel batch assignments for untranslated chapters.")
     p_plan.add_argument("source", help="Path or filename in input/")
     p_plan.add_argument("--work-dir", help="Optional custom work directory")
     p_plan.add_argument("--max-workers", type=int, default=3)
