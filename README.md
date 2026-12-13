@@ -14,7 +14,7 @@
 - `plan` 按正文、注释和书目、目录三个阶段拆分并发批次，控制并发数、单批文件数和字节数。上次中断留下的损坏或半截 XML 会被自动重新排进队列。
 - `review` 提取各章标题和上下文段落，方便核对典故、隐喻和双关语有没有译偏。它还会追踪跨文件的斜体书名，并在打包前检查单章 XML 合法性、重复 `id`、代码块是否被误改、`<html lang>` 和漏译问题。
 - `update-opf` 按固定规则更新 `content.opf` 的书名、双语简介、语言代码、标识符和修改时间，不改动作者名。
-- `package` 注入双语样式、按需修复阅读器排版、打包 `.epub`，然后自动运行 `lint`。`lint` 会核对三端目录一致、注释回引、元数据和压缩包结构，防止临时文件混进成品。
+- `package` 注入双语样式或纯中文 CJK 排版规范（可用 `--no-cjk-typography` 关闭）、按需修复阅读器排版、打包 `.epub`，然后自动运行 `lint`。`lint` 会核对三端目录一致、注释回引、元数据和压缩包结构，防止临时文件混进成品。
 
 ## 指令体积对比
 
@@ -89,7 +89,8 @@ python3 -m epub_translator lint book.epub output/<translated>.epub --lang zh-CN 
 │   ├── cli.py                  # CLI 入口，包含 inspect、plan、review、update-opf、package、lint
 │   ├── epub_io.py              # ePub 解压、角色分类和分阶段分批规划
 │   ├── review.py               # 标题上下文提取、斜体书名追踪和跨文件一致性检查
-│   ├── transforms.py           # OPF 元数据更新、双语和排版 CSS 注入与打包
+│   ├── transforms.py           # OPF 元数据更新、双语/CJK 排版 CSS 注入与打包
+│   ├── typography.py           # 出版商 CSS 分析与纯中文 CJK 排版规范生成
 │   ├── linter.py               # 结构、元数据、目录、回引和漏译校验器
 │   ├── naming.py               # BCP-47 语言规范化与路径命名
 │   └── types.py                # 数据结构定义

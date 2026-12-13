@@ -14,6 +14,7 @@ from typing import List, Optional
 from .epub_io import DC_NS, OPF_NS, join_epub_path, locate_opf, rewrite_scoped_layout_css
 from .naming import build_output_path, normalize_language
 from .types import EpubError, LanguageSpec, OutputMode
+from .typography import apply_cjk_typography_css, build_cjk_typography_css, is_chinese_lang
 
 BILINGUAL_CSS_RULE = (
     "\n/* Bilingual translation styles */\n"
@@ -208,6 +209,78 @@ def _inject_bilingual_css(staging_dir: Path, opf_rel: str, content_dir: str) -> 
             xhtml.write_text(text.replace("</head>", link_tag, 1), encoding="utf-8")
 
 
+def _inject_cjk_typography_css(
+    staging_dir: Path,
+    opf_rel: str,
+    content_dir: str,
+    lang_spec: LanguageSpec,
+) -> None:
+    opf_path = staging_dir / opf_rel
+    _register_opf_namespaces()
+    tree = ET.parse(opf_path)
+    root = tree.getroot()
+
+    css_items: List[Path] = []
+    xhtml_items: List[Path] = []
+    manifest_elem = None
+    existing_ids = set()
+
+    for elem in root.iter():
+        local = elem.tag.split("}", 1)[-1]
+        if local == "manifest":
+            manifest_elem = elem
+        elif local == "item":
+            item_id = elem.attrib.get("id", "")
+            if item_id:
+                existing_ids.add(item_id)
+            href = elem.attrib.get("href", "")
+            mt = elem.attrib.get("media-type", "")
+            rel = join_epub_path(content_dir, href)
+            if mt == "text/css":
+                css_items.append(staging_dir / rel)
+            elif mt == "application/xhtml+xml" and "nav" not in elem.attrib.get("properties", "").split():
+                xhtml_items.append(staging_dir / rel)
+
+    if css_items:
+        for target_css in css_items:
+            if not target_css.is_file():
+                continue
+            existing = target_css.read_text(encoding="utf-8", errors="replace")
+            updated = apply_cjk_typography_css(existing, lang_spec)
+            if updated != existing:
+                target_css.write_bytes(updated.encode("utf-8"))
+        return
+
+    css_rel_from_opf = "Styles/cjk_typography.css"
+    css_abs = (staging_dir / content_dir / css_rel_from_opf) if content_dir else (staging_dir / css_rel_from_opf)
+    css_abs.parent.mkdir(parents=True, exist_ok=True)
+    css_abs.write_bytes(build_cjk_typography_css("", lang_spec).lstrip().encode("utf-8"))
+
+    if manifest_elem is not None and "cjk-typography-css" not in existing_ids:
+        ET.SubElement(
+            manifest_elem,
+            f"{{{OPF_NS}}}item",
+            {
+                "id": "cjk-typography-css",
+                "href": css_rel_from_opf,
+                "media-type": "text/css",
+            },
+        )
+        opf_path.write_bytes(ET.tostring(root, encoding="utf-8", xml_declaration=True))
+
+    for xhtml in xhtml_items:
+        if not xhtml.is_file():
+            continue
+        rel_href = posixpath.relpath(
+            css_abs.relative_to(staging_dir).as_posix(),
+            xhtml.parent.relative_to(staging_dir).as_posix(),
+        )
+        text = xhtml.read_text(encoding="utf-8")
+        if rel_href not in text and "</head>" in text:
+            link_tag = f'  <link rel="stylesheet" type="text/css" href="{rel_href}"/>\n</head>'
+            xhtml.write_text(text.replace("</head>", link_tag, 1), encoding="utf-8")
+
+
 def package_epub(
     work_dir: Path,
     source_path: Path,
@@ -217,6 +290,7 @@ def package_epub(
     explicit_output: Optional[str] = None,
     optimize_layout: bool = False,
     overwrite: bool = True,
+    cjk_typography: bool = True,
 ) -> Path:
     """Build clean _staging/, overlay _translated/, inject CSS/layout fixes, and ZIP as valid ePub."""
     work_root = work_dir.resolve()
@@ -276,6 +350,9 @@ def package_epub(
 
     if optimize_layout:
         optimize_reader_layout(staging_dir, lang_spec)
+
+    if mode == OutputMode.PURE and cjk_typography and is_chinese_lang(lang_spec):
+        _inject_cjk_typography_css(staging_dir, opf_rel, content_dir, lang_spec)
 
     # Strip any stray forbidden artifacts before zipping.
     for path in list(staging_dir.rglob("*")):

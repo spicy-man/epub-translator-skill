@@ -71,6 +71,7 @@ def _cmd_package(args: argparse.Namespace) -> int:
         explicit_output=args.output,
         optimize_layout=args.optimize_layout,
         overwrite=True,
+        cjk_typography=not args.no_cjk_typography,
     )
     report = lint_epub(source_path, out_path, args.lang, OutputMode(args.mode))
     payload = {
@@ -146,6 +147,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pkg.add_argument("--output-dir", help="Output directory (default: <repo-root>/output)")
     p_pkg.add_argument("--output", help="Explicit output .epub file path")
     p_pkg.add_argument("--optimize-layout", action="store_true", help="Normalize div paragraphs & CSS margin/font-size")
+    p_pkg.add_argument(
+        "--no-cjk-typography",
+        action="store_true",
+        help="Disable automatic CJK typography CSS normalization for pure-Chinese output",
+    )
     p_pkg.set_defaults(func=_cmd_package)
 
     p_lint = sub.add_parser("lint", help="Validate a packaged translated ePub against its source ePub.")

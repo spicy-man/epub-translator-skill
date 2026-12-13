@@ -24,6 +24,7 @@ from epub_translator.naming import (
 from epub_translator.review import review_translations
 from epub_translator.transforms import package_epub, update_opf_metadata
 from epub_translator.types import EpubError, OutputMode, SpineRole
+from epub_translator.typography import CJK_TYPOGRAPHY_MARKER
 from tests.fixtures import _write_epub, create_rich_epub, create_sample_epub
 
 
@@ -1740,6 +1741,197 @@ class TestReviewAndCrossFileConsistency(unittest.TestCase):
             out = package_epub(work, src, "en", OutputMode.PURE, root / "output")
             report = lint_epub(src, out, "en", OutputMode.PURE)
             self.assertTrue(report.ok, f"Unexpected errors: {report.errors}")
+
+
+class TestCjkTypography(unittest.TestCase):
+    PUBLISHER_CSS = (
+        "/* Publisher base stylesheet */\n"
+        "@page { margin: 1em; }\n"
+        "@media amzn-kf8 { p.TX { line-height: 1.1; } }\n"
+        "body { font-family: serif; line-height: 1.25; }\n"
+        "p.TX { font-size: 1em; text-align: justify; text-indent: 1.2em; margin-top: 0em; margin-bottom: 0em; }\n"
+        "p.tni1 { font-size: 1em; text-align: justify; text-indent: 0em; margin-top: 0em; margin-bottom: 0em; }\n"
+        "p.CAP { font-size: 0.85em; text-align: center; margin-bottom: 0em; }\n"
+        "p.TPAU { font-size: 1.2em; text-align: center; margin-bottom: 0em; }\n"
+        "p.DED { font-size: 1em; text-align: center; font-style: italic; margin-bottom: 0em; }\n"
+        "p.FN { font-size: 0.78em; margin-bottom: 0.2em; }\n"
+        "li.BIB { font-size: 0.8rem; text-indent: -1.5em; margin-left: 1.5em; }\n"
+        "sup { font-size: 0.7em; }\n"
+        "h2.BMH1 { font-size: 1.2em; font-style: italic; }\n"
+        ".noindent { text-indent: 0em; }\n"
+        ".bl-list { text-indent: 0em; line-height: 1.3em; }\n"
+    )
+
+    def _make_publisher_epub(self, path: Path, css_text: str) -> Path:
+        src = create_sample_epub(path, with_layout_issues=False)
+        with zipfile.ZipFile(src, "r") as zin:
+            files = {n: zin.read(n).decode("utf-8") for n in zin.namelist() if n != "mimetype"}
+        files["OEBPS/Styles/main.css"] = css_text
+        return _write_epub(path, files)
+
+    def test_inspect_detects_publisher_semantic_css_issues_and_ignores_non_body(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = self._make_publisher_epub(root / "input" / "Publisher.epub", self.PUBLISHER_CSS)
+            info = inspect_epub(src, root / "_work" / "Publisher")
+            by_code = {issue.code: issue.detail for issue in info.layout_issues}
+            self.assertIn("CSS_TIGHT_LINE_HEIGHT", by_code)
+            self.assertIn("CSS_MARGIN_ZERO", by_code)
+            self.assertIn("CSS_SHORT_CJK_INDENT", by_code)
+            self.assertIn("p.TX", by_code["CSS_SHORT_CJK_INDENT"])
+            self.assertNotIn("p.CAP", by_code["CSS_SHORT_CJK_INDENT"])
+            self.assertNotIn("p.TPAU", by_code["CSS_SHORT_CJK_INDENT"])
+            self.assertNotIn("p.DED", by_code["CSS_SHORT_CJK_INDENT"])
+
+            non_body_only = (
+                "p.CAP { font-size: 0.85em; text-align: center; margin-bottom: 0em; line-height: 1.1; }\n"
+                "p.TPAU { font-size: 1.2em; text-align: center; margin-bottom: 0em; }\n"
+                "p.DED { font-size: 1em; text-align: center; text-indent: 1em; margin-bottom: 0em; }\n"
+                "p.centered-note { text-align: center; margin-bottom: 0em; text-indent: 1em; }\n"
+            )
+            clean_src = self._make_publisher_epub(root / "input" / "NonBodyOnly.epub", non_body_only)
+            clean_info = inspect_epub(clean_src, root / "_work" / "NonBodyOnly")
+            self.assertEqual(clean_info.layout_issues, [])
+
+    def test_package_pure_zh_injects_cjk_typography_and_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = self._make_publisher_epub(root / "input" / "PubBook.epub", self.PUBLISHER_CSS)
+            work = root / "_work" / "PubBook_work"
+            inspect_epub(src, work)
+            update_opf_metadata(
+                opf_src=work / "OEBPS" / "content.opf",
+                opf_dst=work / "_translated" / "OEBPS" / "content.opf",
+                target_lang="zh-CN",
+                mode=OutputMode.PURE,
+                translated_title="排版规范",
+                translated_description="测试描述。",
+            )
+            out = package_epub(work, src, "zh-CN", OutputMode.PURE, root / "output")
+            with zipfile.ZipFile(out, "r") as zf:
+                out_css = zf.read("OEBPS/Styles/main.css").decode("utf-8")
+
+            self.assertIn(CJK_TYPOGRAPHY_MARKER, out_css)
+            self.assertIn("body { line-height: 1.6; -webkit-hyphens: none; hyphens: none; }", out_css)
+            self.assertIn(
+                "p.TX, p.tni1, p.noindent { line-height: 1.6; text-indent: 2em; margin-bottom: 0.55em; text-align: justify; orphans: 2; widows: 2; }",
+                out_css,
+            )
+            self.assertIn(
+                "p.TX > small:first-child, p.tni1 > small:first-child, p.noindent > small:first-child { font-size: 1em; font-variant: normal; text-transform: none; }",
+                out_css,
+            )
+            self.assertIn("p.FN, li.BIB { font-size: 0.88em; line-height: 1.55; }", out_css)
+            self.assertIn("h2.BMH1 { font-style: normal; }", out_css)
+            self.assertIn(".bl-list { line-height: 1.6; margin-bottom: 0.35em; }", out_css)
+            self.assertIn('em, i { font-style: normal; font-family: "Kaiti SC", "STKaiti", "KaiTi", "FangSong", serif; }', out_css)
+            injected_block = out_css.split(CJK_TYPOGRAPHY_MARKER, 1)[1]
+            for excluded in ("p.CAP", "p.TPAU", "p.DED", "sup"):
+                self.assertNotIn(excluded, injected_block)
+
+            css_trans = work / "_translated" / "OEBPS" / "Styles" / "main.css"
+            css_trans.parent.mkdir(parents=True, exist_ok=True)
+            css_trans.write_bytes(out_css.encode("utf-8"))
+            out2 = package_epub(work, src, "zh-CN", OutputMode.PURE, root / "output")
+            with zipfile.ZipFile(out2, "r") as zf:
+                out_css2 = zf.read("OEBPS/Styles/main.css").decode("utf-8")
+            self.assertEqual(out_css2.count(CJK_TYPOGRAPHY_MARKER), 1)
+            self.assertEqual(out_css2, out_css)
+
+    def test_package_pure_zh_creates_stylesheet_when_source_has_no_css(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = create_sample_epub(root / "input" / "NoCssZh.epub", include_css=False)
+            work = root / "_work" / "NoCssZh_work"
+            inspect_epub(src, work)
+            update_opf_metadata(
+                opf_src=work / "OEBPS" / "content.opf",
+                opf_dst=work / "_translated" / "OEBPS" / "content.opf",
+                target_lang="zh-CN",
+                mode=OutputMode.PURE,
+                translated_title="无样式表中文书",
+                translated_description="测试描述。",
+            )
+            out = package_epub(work, src, "zh-CN", OutputMode.PURE, root / "output")
+            with zipfile.ZipFile(out, "r") as zf:
+                self.assertIn("OEBPS/Styles/cjk_typography.css", zf.namelist())
+                css_text = zf.read("OEBPS/Styles/cjk_typography.css").decode("utf-8")
+                self.assertIn(CJK_TYPOGRAPHY_MARKER, css_text)
+                self.assertIn("p { line-height: 1.6; text-indent: 2em;", css_text)
+                self.assertIn("p > small:first-child { font-size: 1em;", css_text)
+                opf_text = zf.read("OEBPS/content.opf").decode("utf-8")
+                self.assertIn('id="cjk-typography-css"', opf_text)
+                self.assertIn('href="Styles/cjk_typography.css"', opf_text)
+                ch1_text = zf.read("OEBPS/Text/ch01.xhtml").decode("utf-8")
+                self.assertIn("../Styles/cjk_typography.css", ch1_text)
+                nav_text = zf.read("OEBPS/toc.xhtml").decode("utf-8")
+                self.assertNotIn("cjk_typography.css", nav_text)
+
+    def test_package_skips_cjk_typography_when_disabled_or_non_zh_or_bilingual(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = self._make_publisher_epub(root / "input" / "OptOut.epub", self.PUBLISHER_CSS)
+            work = root / "_work" / "OptOut_work"
+            inspect_epub(src, work)
+
+            out_disabled = package_epub(
+                work, src, "zh-CN", OutputMode.PURE, root / "output", cjk_typography=False
+            )
+            with zipfile.ZipFile(out_disabled, "r") as zf:
+                self.assertNotIn(CJK_TYPOGRAPHY_MARKER, zf.read("OEBPS/Styles/main.css").decode("utf-8"))
+
+            out_en = package_epub(work, src, "en", OutputMode.PURE, root / "output")
+            with zipfile.ZipFile(out_en, "r") as zf:
+                self.assertNotIn(CJK_TYPOGRAPHY_MARKER, zf.read("OEBPS/Styles/main.css").decode("utf-8"))
+
+            out_bi = package_epub(work, src, "zh-CN", OutputMode.BILINGUAL, root / "output")
+            with zipfile.ZipFile(out_bi, "r") as zf:
+                bi_css = zf.read("OEBPS/Styles/main.css").decode("utf-8")
+                self.assertIn(".translated", bi_css)
+                self.assertNotIn(CJK_TYPOGRAPHY_MARKER, bi_css)
+
+    def test_cli_package_no_cjk_typography_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = self._make_publisher_epub(root / "input" / "CliFlag.epub", self.PUBLISHER_CSS)
+            work = root / "_work" / "CliFlag_work"
+            inspect_epub(src, work)
+            out_file = root / "output" / "cli_out.epub"
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli_main(
+                    [
+                        "--repo-root",
+                        str(root),
+                        "package",
+                        str(src),
+                        "--work-dir",
+                        str(work),
+                        "--lang",
+                        "zh-CN",
+                        "--mode",
+                        "pure",
+                        "--output",
+                        str(out_file),
+                        "--no-cjk-typography",
+                    ]
+                )
+            self.assertTrue(out_file.is_file())
+            with zipfile.ZipFile(out_file, "r") as zf:
+                self.assertNotIn(CJK_TYPOGRAPHY_MARKER, zf.read("OEBPS/Styles/main.css").decode("utf-8"))
+
+    def test_package_pure_zh_does_not_clobber_centered_bare_p_stylesheet(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cover_css = "p { text-align: center; text-indent: 0; }\n"
+            src = self._make_publisher_epub(root / "input" / "CoverCss.epub", cover_css)
+            work = root / "_work" / "CoverCss_work"
+            inspect_epub(src, work)
+            out = package_epub(work, src, "zh-CN", OutputMode.PURE, root / "output")
+            with zipfile.ZipFile(out, "r") as zf:
+                out_css = zf.read("OEBPS/Styles/main.css").decode("utf-8")
+            injected = out_css.split(CJK_TYPOGRAPHY_MARKER, 1)[1]
+            self.assertNotIn("text-indent: 2em", injected)
+            self.assertNotIn("text-align: justify", injected)
 
 
 if __name__ == "__main__":
