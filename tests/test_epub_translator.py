@@ -1831,7 +1831,7 @@ class TestCjkTypography(unittest.TestCase):
 
             css_trans = work / "_translated" / "OEBPS" / "Styles" / "main.css"
             css_trans.parent.mkdir(parents=True, exist_ok=True)
-            css_trans.write_text(out_css, encoding="utf-8")
+            css_trans.write_bytes(out_css.encode("utf-8"))
             out2 = package_epub(work, src, "zh-CN", OutputMode.PURE, root / "output")
             with zipfile.ZipFile(out2, "r") as zf:
                 out_css2 = zf.read("OEBPS/Styles/main.css").decode("utf-8")

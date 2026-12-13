@@ -248,13 +248,13 @@ def _inject_cjk_typography_css(
             existing = target_css.read_text(encoding="utf-8", errors="replace")
             updated = apply_cjk_typography_css(existing, lang_spec)
             if updated != existing:
-                target_css.write_text(updated, encoding="utf-8")
+                target_css.write_bytes(updated.encode("utf-8"))
         return
 
     css_rel_from_opf = "Styles/cjk_typography.css"
     css_abs = (staging_dir / content_dir / css_rel_from_opf) if content_dir else (staging_dir / css_rel_from_opf)
     css_abs.parent.mkdir(parents=True, exist_ok=True)
-    css_abs.write_text(build_cjk_typography_css("", lang_spec).lstrip(), encoding="utf-8")
+    css_abs.write_bytes(build_cjk_typography_css("", lang_spec).lstrip().encode("utf-8"))
 
     if manifest_elem is not None and "cjk-typography-css" not in existing_ids:
         ET.SubElement(
