@@ -6,6 +6,7 @@ import contextlib
 import io
 import tempfile
 import unittest
+from unittest import mock
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -266,6 +267,41 @@ class TestInspectionAndPlanning(unittest.TestCase):
             plan_done = plan_batches(inspect_epub(epub, work))
             self.assertEqual(plan_done.phase, "done")
             self.assertEqual(plan_done.mode, "none")
+
+    def test_inspect_and_plan_reuse_unpacked_workdir_until_source_changes_or_forced(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "_work" / "cached_book"
+            epub = create_sample_epub(root / "input" / "cached.epub")
+
+            inspect_epub(epub, work)
+            self.assertTrue((work / ".unpack_stamp.json").is_file())
+
+            with mock.patch("epub_translator.epub_io.unpack_epub", side_effect=AssertionError("should not re-unpack")):
+                info2 = inspect_epub(epub, work)
+                self.assertEqual(len(info2.spine), 2)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = cli_main(["--repo-root", str(root), "plan", str(epub), "--work-dir", str(work)])
+                self.assertEqual(rc, 0)
+
+            with mock.patch("epub_translator.epub_io.unpack_epub", wraps=__import__("epub_translator.epub_io", fromlist=["unpack_epub"]).unpack_epub) as spy:
+                inspect_epub(epub, work, force_unpack=True)
+                self.assertEqual(spy.call_count, 1)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = cli_main(["--repo-root", str(root), "plan", str(epub), "--work-dir", str(work), "--force-unpack"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(spy.call_count, 2)
+
+                # Changing source file triggers automatic re-unpack
+                create_sample_epub(epub, with_layout_issues=True)
+                info3 = inspect_epub(epub, work)
+                self.assertEqual(spy.call_count, 3)
+                self.assertTrue(bool(info3.layout_issues))
+
+            # Stamp file must never leak into packaged ePub
+            out = package_epub(work, epub, "zh-CN", OutputMode.PURE, root / "output")
+            with zipfile.ZipFile(out, "r") as zf:
+                self.assertNotIn(".unpack_stamp.json", zf.namelist())
 
 
 class TestTransformsAndLinter(unittest.TestCase):
@@ -632,6 +668,159 @@ class TestTransformsAndLinter(unittest.TestCase):
                 ET.fromstring(out_ch1)
                 self.assertIn('<div class="item"><div class="inner">保留外层嵌套结构</div></div>', out_ch1)
                 self.assertIn('<p class="calibre1">普通叶子段落</p>', out_ch1)
+
+    def test_package_preserves_sibling_top_level_asset_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = create_sample_epub(root / "input" / "SiblingAssets.epub")
+            with zipfile.ZipFile(src, "a") as zf:
+                zf.writestr("images/cover.png", b"PNGDATA", compress_type=zipfile.ZIP_DEFLATED)
+                zf.writestr("fonts/body.ttf", b"TTFDATA", compress_type=zipfile.ZIP_DEFLATED)
+
+            work = root / "_work" / "SiblingAssets_translation_work"
+            inspect_epub(src, work)
+            self._populate_translated_pure(work)
+            (work / "_scratch").mkdir(exist_ok=True)
+            (work / "_scratch" / "tmp.txt").write_text("ignore", encoding="utf-8")
+            (work / "notes.md").write_text("ignore", encoding="utf-8")
+
+            update_opf_metadata(
+                opf_src=work / "OEBPS" / "content.opf",
+                opf_dst=work / "_translated" / "OEBPS" / "content.opf",
+                target_lang="zh-CN",
+                mode=OutputMode.PURE,
+                translated_title="同级资源测试",
+                translated_description="测试描述。",
+            )
+            out = package_epub(work, src, "zh-CN", OutputMode.PURE, root / "output")
+            with zipfile.ZipFile(out, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("images/cover.png", names)
+                self.assertIn("fonts/body.ttf", names)
+                self.assertNotIn("notes.md", names)
+                self.assertFalse(any(n.startswith("_scratch/") for n in names))
+
+    def test_bilingual_multi_css_injection_and_linter_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {
+                "META-INF/container.xml": (
+                    '<?xml version="1.0" encoding="UTF-8"?>\n'
+                    '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                    '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'
+                ),
+                "OEBPS/content.opf": (
+                    '<?xml version="1.0" encoding="UTF-8"?>\n'
+                    '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">'
+                    '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+                    '<dc:identifier id="id">urn:uuid:multi-css</dc:identifier>'
+                    '<dc:title>Multi CSS</dc:title><dc:creator>Author</dc:creator>'
+                    '<dc:language>en</dc:language><dc:description>Desc.</dc:description></metadata>'
+                    '<manifest>'
+                    '<item id="cover-css" href="Styles/cover.css" media-type="text/css"/>'
+                    '<item id="body-css" href="Styles/body.css" media-type="text/css"/>'
+                    '<item id="ch01" href="Text/ch01.xhtml" media-type="application/xhtml+xml"/>'
+                    '</manifest><spine><itemref idref="ch01"/></spine></package>'
+                ),
+                "OEBPS/Styles/cover.css": ".cover { text-align: center; }\n",
+                "OEBPS/Styles/body.css": "body { font-family: serif; }\n",
+                "OEBPS/Text/ch01.xhtml": (
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">'
+                    '<head><title>Ch1</title><link rel="stylesheet" type="text/css" href="../Styles/body.css"/></head>'
+                    '<body><h1>Chapter One</h1><p>This is a full body paragraph for testing multi stylesheet bilingual injection.</p></body></html>'
+                ),
+            }
+            src = _write_epub(root / "input" / "MultiCss.epub", files)
+            work = root / "_work" / "MultiCss_translation_work"
+            inspect_epub(src, work)
+            ch1_t = work / "_translated" / "OEBPS" / "Text" / "ch01.xhtml"
+            ch1_t.parent.mkdir(parents=True, exist_ok=True)
+            ch1_t.write_text(
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">'
+                '<head><title>Ch1</title><link rel="stylesheet" type="text/css" href="../Styles/body.css"/></head>'
+                '<body><h1>Chapter One</h1><h1 class="translated">第一章</h1>'
+                '<p>This is a full body paragraph for testing multi stylesheet bilingual injection.</p>'
+                '<p class="translated">这是用于测试多样式表双语注入的完整正文段落。</p></body></html>',
+                encoding="utf-8",
+            )
+            update_opf_metadata(
+                opf_src=work / "OEBPS" / "content.opf",
+                opf_dst=work / "_translated" / "OEBPS" / "content.opf",
+                target_lang="zh-CN",
+                mode=OutputMode.BILINGUAL,
+                translated_title="多样式表测试",
+                translated_description="测试描述。",
+            )
+            out = package_epub(work, src, "zh-CN", OutputMode.BILINGUAL, root / "output")
+            with zipfile.ZipFile(out, "r") as zf:
+                self.assertIn(".translated", zf.read("OEBPS/Styles/cover.css").decode("utf-8"))
+                self.assertIn(".translated", zf.read("OEBPS/Styles/body.css").decode("utf-8"))
+            report = lint_epub(src, out, "zh-CN", OutputMode.BILINGUAL)
+            self.assertTrue(report.ok, f"Unexpected errors: {report.errors}")
+
+            # If only cover.css has .translated and body.css does not, linter must catch it.
+            broken = root / "output" / "broken.epub"
+            with zipfile.ZipFile(out, "r") as zin:
+                broken_files = {
+                    n: zin.read(n).decode("utf-8")
+                    for n in zin.namelist()
+                    if n != "mimetype"
+                }
+            broken_files["OEBPS/Styles/body.css"] = "body { font-family: serif; }\n"
+            _write_epub(broken, broken_files)
+            bad_report = lint_epub(src, broken, "zh-CN", OutputMode.BILINGUAL)
+            self.assertFalse(bad_report.ok)
+            self.assertIn("BILINGUAL_CSS_MISSING", {e.code for e in bad_report.errors})
+
+    def test_layout_optimizer_scopes_css_rules_and_preserves_non_body_styles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            css_text = (
+                "body { margin: 0; font-size: 0.8rem; }\n"
+                "p, div.calibre1 { margin: 0; font-size: 0.85rem; }\n"
+                "sup, .footnote { font-size: 0.75rem; margin: 0; }\n"
+                "figure { margin: 0; }\n"
+                "p.caption { font-size: 0.8rem; margin: 0; }\n"
+            )
+            src = create_sample_epub(root / "input" / "ScopedCss.epub", with_layout_issues=True)
+            with zipfile.ZipFile(src, "r") as zin:
+                src_files = {n: zin.read(n).decode("utf-8") for n in zin.namelist() if n != "mimetype"}
+            src_files["OEBPS/Styles/main.css"] = css_text
+            _write_epub(src, src_files)
+
+            work = root / "_work" / "ScopedCss_translation_work"
+            inspect_epub(src, work)
+            update_opf_metadata(
+                opf_src=work / "OEBPS" / "content.opf",
+                opf_dst=work / "_translated" / "OEBPS" / "content.opf",
+                target_lang="zh-CN",
+                mode=OutputMode.PURE,
+                translated_title="样式作用域测试",
+                translated_description="测试描述。",
+            )
+            out = package_epub(work, src, "zh-CN", OutputMode.PURE, root / "output", optimize_layout=True)
+            with zipfile.ZipFile(out, "r") as zf:
+                out_css = zf.read("OEBPS/Styles/main.css").decode("utf-8")
+            self.assertIn("body { margin: 0; font-size: 1em; }", out_css)
+            self.assertIn("p, div.calibre1 { margin: 6pt 0 0; font-size: 1em; }", out_css)
+            self.assertIn("sup, .footnote { font-size: 0.75rem; margin: 0; }", out_css)
+            self.assertIn("figure { margin: 0; }", out_css)
+            self.assertIn("p.caption { font-size: 0.8rem; margin: 0; }", out_css)
+
+            # Inspect must not flag layout issues when only sup/figure use small font or margin: 0.
+            clean_src = create_sample_epub(root / "input" / "CleanScoped.epub", with_layout_issues=False)
+            with zipfile.ZipFile(clean_src, "r") as zin:
+                clean_files = {n: zin.read(n).decode("utf-8") for n in zin.namelist() if n != "mimetype"}
+            clean_files["OEBPS/Styles/main.css"] = (
+                "body { font-size: 1em; margin: 0; }\n"
+                "sup { font-size: 0.75rem; }\n"
+                "figure { margin: 0; }\n"
+            )
+            _write_epub(clean_src, clean_files)
+            clean_info = inspect_epub(clean_src, root / "_work" / "CleanScoped")
+            self.assertEqual(clean_info.layout_issues, [])
 
 
 class TestReviewAndCrossFileConsistency(unittest.TestCase):
@@ -1116,6 +1305,223 @@ class TestReviewAndCrossFileConsistency(unittest.TestCase):
                     ]
                 )
             self.assertEqual(rc_ok, 0)
+
+    def test_linter_and_review_validate_toc_xhtml_lang_and_landmarks_concat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = create_sample_epub(root / "input" / "TocLang.epub")
+            work = root / "_work" / "TocLang_translation_work"
+            inspect_epub(src, work)
+
+            t_root = work / "_translated" / "OEBPS"
+            (t_root / "Text").mkdir(parents=True, exist_ok=True)
+            (t_root / "Text" / "ch01.xhtml").write_text(
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">'
+                '<head><title>Ch1</title><link rel="stylesheet" type="text/css" href="../Styles/main.css"/></head>'
+                '<body><h1 id="top">第一章：可执行规则</h1>'
+                '<p>这是现代工程师在<strong>Python</strong>编程中一个<em>非常重要</em>的概念。</p>'
+                '<p>优秀的系统会将脆弱的文档转化为<em>经过验证的代码</em>和自动化检查。</p>'
+                '<pre><code>def verify_epub(path: str) -> bool:\n    return path.endswith(".epub")</code></pre>'
+                '<p><img src="../Images/fig1.png" alt="流水线架构图"/></p></body></html>',
+                encoding="utf-8",
+            )
+            (t_root / "Text" / "ch02.xhtml").write_text(
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">'
+                '<head><title>Ch2</title><link rel="stylesheet" type="text/css" href="../Styles/main.css"/></head>'
+                '<body><h1>第二章：实证消融</h1>'
+                '<p>在第二章中，我们将衡量额外指令是否真正改善结果。</p>'
+                '<p>当一条规则可以由编译器或检查器验证时，纯文本只会浪费上下文。</p>'
+                '<p><a href="ch01.xhtml#top">返回第一章</a></p></body></html>',
+                encoding="utf-8",
+            )
+            (t_root / "toc.ncx").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">'
+                '<head><meta name="dtb:uid" content="urn:uuid:12345678-1234-1234-1234-123456789abc"/></head>'
+                '<docTitle><text>验证系统</text></docTitle><navMap>'
+                '<navPoint id="np-1" playOrder="1"><navLabel><text>第一章：可执行规则</text></navLabel><content src="Text/ch01.xhtml"/></navPoint>'
+                '<navPoint id="np-2" playOrder="2"><navLabel><text>第二章：实证消融</text></navLabel><content src="Text/ch02.xhtml"/></navPoint>'
+                '</navMap></ncx>',
+                encoding="utf-8",
+            )
+            # toc.xhtml keeps xml:lang="en" lang="en" and concatenates landmarks text
+            (t_root / "toc.xhtml").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="en" lang="en">'
+                '<head><title>目录</title></head><body>'
+                '<nav epub:type="toc"><h1>目录</h1><ol>'
+                '<li><a href="Text/ch01.xhtml">第一章：可执行规则</a></li>'
+                '<li><a href="Text/ch02.xhtml">第二章：实证消融</a></li>'
+                '</ol></nav>'
+                '<nav epub:type="landmarks"><ol>'
+                '<li><a epub:type="bodymatter" href="Text/ch01.xhtml">Start Reading 开始阅读</a></li>'
+                '</ol></nav>'
+                '<nav epub:type="page-list"><ol>'
+                '<li><a href="Text/ch01.xhtml#p1">1</a></li>'
+                '<li><a href="Text/ch02.xhtml#p2">2</a></li>'
+                '</ol></nav></body></html>',
+                encoding="utf-8",
+            )
+
+            rev = review_translations(work, target_lang="zh-CN", mode=OutputMode.PURE)
+            rev_codes = {i.code for i in rev.issues}
+            self.assertIn("XHTML_LANG_MISMATCH", rev_codes)
+            self.assertIn("XHTML_XMLLANG_MISMATCH", rev_codes)
+            self.assertIn("TOC_BILINGUAL_CONCAT", rev_codes)
+
+            update_opf_metadata(
+                opf_src=work / "OEBPS" / "content.opf",
+                opf_dst=t_root / "content.opf",
+                target_lang="zh-CN",
+                mode=OutputMode.PURE,
+                translated_title="验证系统",
+                translated_description="测试描述。",
+            )
+            out = package_epub(work, src, "zh-CN", OutputMode.PURE, root / "output")
+            lint = lint_epub(src, out, "zh-CN", OutputMode.PURE)
+            self.assertFalse(lint.ok)
+            lint_codes = {e.code for e in lint.errors}
+            self.assertIn("XHTML_LANG_MISMATCH", lint_codes)
+            self.assertIn("XHTML_XMLLANG_MISMATCH", lint_codes)
+            self.assertIn("TOC_BILINGUAL_CONCAT", lint_codes)
+
+    def test_linter_non_cjk_completeness_and_bilingual_concat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Case A: EN -> FR pure mode
+            src = create_sample_epub(root / "input" / "EnToFr.epub")
+            work = root / "_work" / "EnToFr_translation_work"
+            inspect_epub(src, work)
+            t_root = work / "_translated" / "OEBPS"
+            (t_root / "Text").mkdir(parents=True, exist_ok=True)
+
+            # ch01 completely untranslated + bilingual-concat img alt
+            (t_root / "Text" / "ch01.xhtml").write_text(
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="fr" lang="fr">'
+                '<head><title>Ch1</title><link rel="stylesheet" type="text/css" href="../Styles/main.css"/></head>'
+                '<body><h1 id="top">Chapter 1: Executable Rules</h1>'
+                '<p>This is a <em>very important</em> concept in <strong>Python</strong> programming for modern engineers.</p>'
+                '<p>Good systems turn fragile prose into <em>verified code</em> and automated checks.</p>'
+                '<pre><code>def verify_epub(path: str) -> bool:\n    return path.endswith(".epub")</code></pre>'
+                '<p><img src="../Images/fig1.png" alt="Architecture diagram of the pipeline (Schéma d\'architecture du pipeline)"/></p>'
+                '</body></html>',
+                encoding="utf-8",
+            )
+            # ch02 partially translated (second paragraph left in English)
+            (t_root / "Text" / "ch02.xhtml").write_text(
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="fr" lang="fr">'
+                '<head><title>Ch2</title><link rel="stylesheet" type="text/css" href="../Styles/main.css"/></head>'
+                '<body><h1>Chapitre 2 : Ablation empirique</h1>'
+                '<p>Dans le deuxième chapitre, nous mesurons si des instructions supplémentaires améliorent réellement les résultats.</p>'
+                '<p>When a rule can be checked by a compiler or linter, prose only wastes context tokens.</p>'
+                '<p><a href="ch01.xhtml#top">Retour au chapitre 1</a></p></body></html>',
+                encoding="utf-8",
+            )
+            (t_root / "toc.ncx").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">'
+                '<head><meta name="dtb:uid" content="urn:uuid:12345678-1234-1234-1234-123456789abc"/></head>'
+                '<docTitle><text>Systèmes de vérification</text></docTitle><navMap>'
+                '<navPoint id="np-1" playOrder="1"><navLabel><text>Chapter 1: Executable Rules / Chapitre 1 : Règles exécutables</text></navLabel><content src="Text/ch01.xhtml"/></navPoint>'
+                '<navPoint id="np-2" playOrder="2"><navLabel><text>Chapitre 2 : Ablation empirique</text></navLabel><content src="Text/ch02.xhtml"/></navPoint>'
+                '</navMap></ncx>',
+                encoding="utf-8",
+            )
+            (t_root / "toc.xhtml").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="fr" lang="fr">'
+                '<head><title>Table des matières</title></head><body>'
+                '<nav epub:type="toc"><h1>Table des matières</h1><ol>'
+                '<li><a href="Text/ch01.xhtml">Chapitre 1 : Règles exécutables</a></li>'
+                '<li><a href="Text/ch02.xhtml">Chapitre 2 : Ablation empirique</a></li>'
+                '</ol></nav>'
+                '<nav epub:type="landmarks"><ol>'
+                '<li><a epub:type="bodymatter" href="Text/ch01.xhtml">Start Reading / Commencer la lecture</a></li>'
+                '</ol></nav>'
+                '<nav epub:type="page-list"><ol>'
+                '<li><a href="Text/ch01.xhtml#p1">1</a></li>'
+                '<li><a href="Text/ch02.xhtml#p2">2</a></li>'
+                '</ol></nav></body></html>',
+                encoding="utf-8",
+            )
+            update_opf_metadata(
+                opf_src=work / "OEBPS" / "content.opf",
+                opf_dst=t_root / "content.opf",
+                target_lang="fr",
+                mode=OutputMode.PURE,
+                translated_title="Systèmes de vérification",
+                translated_description="Un guide concis.",
+            )
+            out = package_epub(work, src, "fr", OutputMode.PURE, root / "output")
+            report = lint_epub(src, out, "fr", OutputMode.PURE)
+            self.assertFalse(report.ok)
+            codes = {e.code for e in report.errors}
+            self.assertIn("UNTRANSLATED_CHAPTER", codes)
+            self.assertIn("PARTIAL_UNTRANSLATED_PARAGRAPHS", codes)
+            self.assertIn("UNTRANSLATED_HEADING", codes)
+            self.assertIn("IMG_ALT_BILINGUAL_CONCAT", codes)
+            self.assertIn("TOC_BILINGUAL_CONCAT", codes)
+
+            # Case B: ZH -> EN pure mode catches leftover Chinese paragraph and untranslated heading
+            zh_files = {
+                "META-INF/container.xml": (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                    '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'
+                ),
+                "OEBPS/content.opf": (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">'
+                    '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+                    '<dc:identifier id="id">urn:uuid:zh-src</dc:identifier>'
+                    '<dc:title>中文原书</dc:title><dc:creator>作者</dc:creator>'
+                    '<dc:language>zh-CN</dc:language><dc:description>原书简介。</dc:description></metadata>'
+                    '<manifest><item id="c1" href="Text/ch01.xhtml" media-type="application/xhtml+xml"/></manifest>'
+                    '<spine><itemref idref="c1"/></spine></package>'
+                ),
+                "OEBPS/Text/ch01.xhtml": (
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">'
+                    '<head><title>第一章</title></head><body>'
+                    '<h1>第一章：系统设计</h1>'
+                    '<p>这是一个关于分布式系统可靠性的完整中文段落，用于验证中译英检查。</p>'
+                    '<p>第二个段落同样包含足够多的中文内容以便触发漏译检测。</p>'
+                    '</body></html>'
+                ),
+            }
+            zh_src = _write_epub(root / "input" / "ZhToEn.epub", zh_files)
+            zh_work = root / "_work" / "ZhToEn_work"
+            inspect_epub(zh_src, zh_work)
+            zh_ch1 = zh_work / "_translated" / "OEBPS" / "Text" / "ch01.xhtml"
+            zh_ch1.parent.mkdir(parents=True, exist_ok=True)
+            zh_ch1.write_text(
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">'
+                '<head><title>Ch1</title></head><body>'
+                '<h1>第一章：系统设计</h1>'
+                '<p>This is a translated English paragraph about distributed systems reliability.</p>'
+                '<p>第二个段落同样包含足够多的中文内容以便触发漏译检测。</p>'
+                '</body></html>',
+                encoding="utf-8",
+            )
+            update_opf_metadata(
+                opf_src=zh_work / "OEBPS" / "content.opf",
+                opf_dst=zh_work / "_translated" / "OEBPS" / "content.opf",
+                target_lang="en",
+                mode=OutputMode.PURE,
+                translated_title="Original Book",
+                translated_description="Book description.",
+            )
+            zh_out = package_epub(zh_work, zh_src, "en", OutputMode.PURE, root / "output")
+            zh_report = lint_epub(zh_src, zh_out, "en", OutputMode.PURE)
+            self.assertFalse(zh_report.ok)
+            zh_codes = {e.code for e in zh_report.errors}
+            self.assertIn("PARTIAL_UNTRANSLATED_PARAGRAPHS", zh_codes)
+            self.assertIn("UNTRANSLATED_HEADING", zh_codes)
 
 
 if __name__ == "__main__":

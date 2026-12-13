@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import posixpath
 import re
 import xml.etree.ElementTree as ET
@@ -33,14 +34,59 @@ _DIV_PARA_RE = re.compile(
     r'<div\b[^>]*class=["\'][^"\']*\b(?:item|calibre\d*|para|paragraph)\b[^"\']*["\'][^>]*>',
     re.IGNORECASE,
 )
-_CSS_MARGIN_ZERO_RE = re.compile(
-    r"(?:^|[},])\s*(?:p|div\.(?:item|calibre\d*))\s*\{[^}]*margin\s*:\s*0(?:px|em|rem|pt)?\s*;",
-    re.IGNORECASE | re.MULTILINE,
-)
-_CSS_SMALL_FONT_RE = re.compile(
-    r"font-size\s*:\s*(0?\.[0-8]\d*)\s*rem\b",
+_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_CSS_RULE_BLOCK_RE = re.compile(r"([^{}@]+?)\{([^{}]*)\}", re.DOTALL)
+_CSS_PARA_SELECTOR_RE = re.compile(
+    r"^(?:p|div\.(?:item|calibre\d*|para|paragraph))(?:\.(?:item|calibre\d*|para|paragraph))?$",
     re.IGNORECASE,
 )
+_CSS_BASE_FONT_SELECTOR_RE = re.compile(
+    r"^(?:html|body|p|div\.(?:item|calibre\d*|para|paragraph))(?:\.(?:item|calibre\d*|para|paragraph))?$",
+    re.IGNORECASE,
+)
+_CSS_MARGIN_ZERO_DECL_RE = re.compile(
+    r"(margin\s*:\s*)0(?:px|em|rem|pt)?(\s*;)",
+    re.IGNORECASE,
+)
+_CSS_SMALL_FONT_DECL_RE = re.compile(
+    r"(font-size\s*:\s*)0?\.[0-8]\d*\s*rem(\s*;)",
+    re.IGNORECASE,
+)
+
+
+def _selector_group_matches(raw_selector: str, pattern: re.Pattern[str]) -> bool:
+    cleaned = _CSS_COMMENT_RE.sub("", raw_selector).strip()
+    if not cleaned:
+        return False
+    parts = [part.strip() for part in cleaned.split(",") if part.strip()]
+    return bool(parts) and all(pattern.match(part) for part in parts)
+
+
+def has_css_margin_zero(css_text: str) -> bool:
+    for match in _CSS_RULE_BLOCK_RE.finditer(css_text):
+        if _selector_group_matches(match.group(1), _CSS_PARA_SELECTOR_RE) and _CSS_MARGIN_ZERO_DECL_RE.search(match.group(2)):
+            return True
+    return False
+
+
+def has_css_small_font(css_text: str) -> bool:
+    for match in _CSS_RULE_BLOCK_RE.finditer(css_text):
+        if _selector_group_matches(match.group(1), _CSS_BASE_FONT_SELECTOR_RE) and _CSS_SMALL_FONT_DECL_RE.search(match.group(2)):
+            return True
+    return False
+
+
+def rewrite_scoped_layout_css(css_text: str) -> str:
+    def _replace_block(match: re.Match[str]) -> str:
+        selector, body = match.group(1), match.group(2)
+        updated_body = body
+        if _selector_group_matches(selector, _CSS_PARA_SELECTOR_RE):
+            updated_body = _CSS_MARGIN_ZERO_DECL_RE.sub(r"\g<1>6pt 0 0\2", updated_body)
+        if _selector_group_matches(selector, _CSS_BASE_FONT_SELECTOR_RE):
+            updated_body = _CSS_SMALL_FONT_DECL_RE.sub(r"\g<1>1em\2", updated_body)
+        return f"{selector}{{{updated_body}}}"
+
+    return _CSS_RULE_BLOCK_RE.sub(_replace_block, css_text)
 
 _TOC_STEM_RE = re.compile(
     r"^(?:toc|cont|contents|table[-_]?of[-_]?contents|bundle[-_]?content|nav)\d*$",
@@ -64,6 +110,7 @@ _BACKMATTER_EPUB_TYPES = {
     "glossary",
 }
 _OPS_TYPE_ATTR = "{http://www.idpf.org/2007/ops}type"
+_UNPACK_STAMP_NAME = ".unpack_stamp.json"
 
 
 def parse_guide_roles(root: ET.Element, content_dir: str) -> Dict[str, str]:
@@ -155,6 +202,32 @@ def _join_epub_path(content_dir: str, href: str) -> str:
     return posixpath.normpath(posixpath.join(content_dir, clean_href))
 
 
+def _source_fingerprint(source_path: Path) -> Dict[str, object]:
+    stat = source_path.stat()
+    return {
+        "source_path": str(source_path.resolve()),
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+    }
+
+
+def _can_reuse_unpacked(source_path: Path, work_dir: Path) -> bool:
+    if not source_path.is_file() or source_path.suffix.lower() != ".epub":
+        return False
+    work_root = work_dir.resolve()
+    stamp_path = work_root / _UNPACK_STAMP_NAME
+    if not stamp_path.is_file() or not (work_root / "META-INF" / "container.xml").is_file():
+        return False
+    try:
+        recorded = json.loads(stamp_path.read_text(encoding="utf-8"))
+        if recorded != _source_fingerprint(source_path):
+            return False
+        opf_rel, _ = locate_opf(work_root)
+        return (work_root / opf_rel).is_file()
+    except (OSError, json.JSONDecodeError, ET.ParseError, EpubError):
+        return False
+
+
 def unpack_epub(source_path: Path, work_dir: Path) -> Path:
     if not source_path.is_file():
         raise EpubError(f"File not found: {source_path}")
@@ -178,6 +251,10 @@ def unpack_epub(source_path: Path, work_dir: Path) -> Path:
         raise EpubError("Invalid ePub: missing META-INF/container.xml")
 
     _check_drm(work_root)
+    (work_root / _UNPACK_STAMP_NAME).write_text(
+        json.dumps(_source_fingerprint(source_path), ensure_ascii=False),
+        encoding="utf-8",
+    )
     return work_root
 
 
@@ -229,8 +306,16 @@ def is_valid_translated_file(path: Path, *, expected_root: str) -> bool:
     return root.tag.split("}", 1)[-1].lower() == expected_root
 
 
-def inspect_epub(source_path: Path, work_dir: Path) -> EpubInspection:
-    work_root = unpack_epub(source_path, work_dir)
+def inspect_epub(
+    source_path: Path,
+    work_dir: Path,
+    *,
+    force_unpack: bool = False,
+) -> EpubInspection:
+    if not force_unpack and _can_reuse_unpacked(source_path, work_dir):
+        work_root = work_dir.resolve()
+    else:
+        work_root = unpack_epub(source_path, work_dir)
     opf_rel, content_dir = locate_opf(work_root)
     opf_abs = work_root / opf_rel
     if not opf_abs.is_file():
@@ -346,7 +431,7 @@ def inspect_epub(source_path: Path, work_dir: Path) -> EpubInspection:
         if not css_abs.is_file():
             continue
         css_text = css_abs.read_text(encoding="utf-8", errors="replace")
-        if _CSS_MARGIN_ZERO_RE.search(css_text):
+        if has_css_margin_zero(css_text):
             layout_issues.append(
                 LayoutIssue(
                     code="CSS_MARGIN_ZERO",
@@ -354,7 +439,7 @@ def inspect_epub(source_path: Path, work_dir: Path) -> EpubInspection:
                     detail="CSS hardcodes margin: 0 on body paragraph selector.",
                 )
             )
-        if _CSS_SMALL_FONT_RE.search(css_text):
+        if has_css_small_font(css_text):
             layout_issues.append(
                 LayoutIssue(
                     code="CSS_SMALL_FONT_SIZE",

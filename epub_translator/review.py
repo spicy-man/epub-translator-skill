@@ -410,6 +410,7 @@ def analyze_cross_file_consistency(
     *,
     check_untranslated_headings: bool = True,
     bilingual: Optional[bool] = None,
+    target_lang: Optional[str] = None,
 ) -> Tuple[
     List[LintIssue],
     Dict[str, List[Tuple[Dict[str, str], Dict[str, str]]]],
@@ -436,12 +437,21 @@ def analyze_cross_file_consistency(
             heading_index[rel_path] = pairs
 
             if check_untranslated_headings:
+                is_cjk_target = target_lang is None or target_lang.lower() in ("zh", "ja", "ko")
                 for o_h, t_h in pairs:
-                    if (
-                        len(_LATIN_WORD_RE.findall(o_h["text"])) >= 2
-                        and not _CJK_RE.search(t_h["text"])
-                        and normalize_title(o_h["text"]) == normalize_title(t_h["text"])
-                    ):
+                    if normalize_title(o_h["text"]) != normalize_title(t_h["text"]):
+                        continue
+                    is_untranslated = False
+                    if is_cjk_target:
+                        is_untranslated = (
+                            len(_LATIN_WORD_RE.findall(o_h["text"])) >= 2
+                            and not _CJK_RE.search(t_h["text"])
+                        )
+                    elif _CJK_RE.search(o_h["text"]) and _CJK_RE.search(t_h["text"]):
+                        is_untranslated = True
+                    elif len(_LATIN_WORD_RE.findall(o_h["text"])) >= 3:
+                        is_untranslated = True
+                    if is_untranslated:
                         issues.append(
                             LintIssue(
                                 "error",
@@ -705,11 +715,7 @@ def review_translations(
         spine_roles.append((rel, role))
 
     bilingual_flag = (mode == OutputMode.BILINGUAL) if mode is not None else None
-    check_untranslated = (
-        True
-        if lang_spec is None
-        else (lang_spec.short_code in ("zh", "ja", "ko") and mode != OutputMode.BILINGUAL)
-    )
+    check_untranslated = mode != OutputMode.BILINGUAL
     issues, heading_index, italic_refs = analyze_cross_file_consistency(
         orig_dir=work_root,
         trans_dir=translated_root,
@@ -718,6 +724,7 @@ def review_translations(
         toc_xhtml=toc_xhtml,
         check_untranslated_headings=check_untranslated,
         bilingual=bilingual_flag,
+        target_lang=lang_spec.short_code if lang_spec is not None else None,
     )
 
     filter_set = set(files) if files else None
