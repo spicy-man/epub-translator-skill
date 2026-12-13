@@ -364,10 +364,10 @@ def build_cjk_typography_css(css_text: str, lang_spec: LanguageSpec) -> str:
 
     lines = [
         f"\n{CJK_TYPOGRAPHY_MARKER}",
-        "body { line-height: 1.7; -webkit-hyphens: none; hyphens: none; }",
+        "body { line-height: 1.65; -webkit-hyphens: none; hyphens: none; }",
         (
-            f"{', '.join(body_sels)} {{ line-height: 1.7; text-indent: 2em; "
-            "margin-bottom: 0.45em; text-align: justify; orphans: 2; widows: 2; }"
+            f"{', '.join(body_sels)} {{ line-height: 1.65; text-indent: 2em; "
+            "margin-bottom: 0.55em; text-align: justify; orphans: 2; widows: 2; }"
         ),
         (
             f"{', '.join(small_sels)} {{ font-size: 1em; font-variant: normal; "
