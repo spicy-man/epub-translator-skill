@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import codecs
+import html.entities
 import json
 import posixpath
 import re
@@ -9,6 +11,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import unquote
 
 from .types import (
     BatchAssignment,
@@ -30,6 +33,54 @@ ENC_NS = "http://www.w3.org/2001/04/xmlenc#"
 _XML_DECL_ENCODING_RE = re.compile(
     rb'<\?xml[^>]+encoding=["\']([^"\']+)["\']', re.IGNORECASE
 )
+_META_CHARSET_RE = re.compile(
+    rb'charset\s*=\s*["\']?([A-Za-z0-9._-]+)', re.IGNORECASE
+)
+_XML_BUILTIN_ENTITIES = {"amp", "lt", "gt", "quot", "apos"}
+_NAMED_ENTITY_RE = re.compile(r"&([A-Za-z][A-Za-z0-9]+);")
+
+
+def _replace_html_named_entities(text: str) -> str:
+    def _sub(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name in _XML_BUILTIN_ENTITIES:
+            return match.group(0)
+        resolved = html.entities.html5.get(f"{name};")
+        if resolved is None:
+            return match.group(0)
+        return "".join(f"&#{ord(ch)};" for ch in resolved)
+
+    return _NAMED_ENTITY_RE.sub(_sub, text)
+
+
+def read_xml_text(path: Path) -> str:
+    """Read an XML/XHTML file honoring BOM, XML encoding declaration, or meta charset."""
+    raw = path.read_bytes()
+    encoding = "utf-8"
+    if raw.startswith(b"\xef\xbb\xbf"):
+        encoding = "utf-8-sig"
+    elif raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encoding = "utf-16"
+    else:
+        match = _XML_DECL_ENCODING_RE.search(raw[:256]) or _META_CHARSET_RE.search(raw[:1024])
+        if match:
+            cand = match.group(1).decode("ascii", errors="ignore").strip()
+            try:
+                codecs.lookup(cand)
+                encoding = cand
+            except LookupError:
+                encoding = "utf-8"
+    return raw.decode(encoding, errors="replace")
+
+
+def parse_xml_text(raw_text: str) -> ET.Element:
+    """Parse XML/XHTML text, resolving EPUB 2 HTML5 named entities safely."""
+    return ET.fromstring(_replace_html_named_entities(raw_text))
+
+
+def parse_xml_file(path: Path) -> ET.Element:
+    """Read and parse an XML/XHTML file with declared encoding and HTML5 entity support."""
+    return parse_xml_text(read_xml_text(path))
 _DIV_PARA_RE = re.compile(
     r'<div\b[^>]*class=["\'][^"\']*\b(?:item|calibre\d*|para|paragraph)\b[^"\']*["\'][^>]*>',
     re.IGNORECASE,
@@ -122,7 +173,7 @@ def parse_guide_roles(root: ET.Element, content_dir: str) -> Dict[str, str]:
             ref_type = (elem.attrib.get("type") or "").strip().lower()
             href = (elem.attrib.get("href") or "").strip()
             if ref_type and href:
-                roles[_join_epub_path(content_dir, href)] = ref_type
+                roles[join_epub_path(content_dir, href)] = ref_type
     return roles
 
 
@@ -148,7 +199,7 @@ def classify_spine_role(
     xhtml_root: Optional[ET.Element] = None
     if abs_path.is_file():
         try:
-            xhtml_root = ET.fromstring(abs_path.read_text(encoding="utf-8", errors="replace"))
+            xhtml_root = parse_xml_file(abs_path)
         except ET.ParseError:
             xhtml_root = None
 
@@ -195,8 +246,8 @@ def _classify_size(size_bytes: int) -> str:
     return "large"
 
 
-def _join_epub_path(content_dir: str, href: str) -> str:
-    clean_href = href.split("#", 1)[0]
+def join_epub_path(content_dir: str, href: str) -> str:
+    clean_href = unquote(href.split("#", 1)[0])
     if not content_dir:
         return posixpath.normpath(clean_href)
     return posixpath.normpath(posixpath.join(content_dir, clean_href))
@@ -286,7 +337,7 @@ def locate_opf(work_dir: Path) -> Tuple[str, str]:
         if elem.tag.endswith("rootfile"):
             full_path = elem.attrib.get("full-path")
             if full_path:
-                opf_rel = posixpath.normpath(full_path)
+                opf_rel = posixpath.normpath(unquote(full_path))
                 parent = posixpath.dirname(opf_rel)
                 return opf_rel, parent
     raise EpubError("Invalid container.xml: no <rootfile full-path=...> found")
@@ -296,11 +347,11 @@ def is_valid_translated_file(path: Path, *, expected_root: str) -> bool:
     """Return True if a checkpoint file exists, is non-empty valid XML, and matches expected root tag."""
     if not path.is_file():
         return False
-    raw = path.read_text(encoding="utf-8", errors="replace")
+    raw = read_xml_text(path)
     if not raw.strip():
         return False
     try:
-        root = ET.fromstring(raw)
+        root = parse_xml_text(raw)
     except ET.ParseError:
         return False
     return root.tag.split("}", 1)[-1].lower() == expected_root
@@ -343,7 +394,7 @@ def inspect_epub(
             props = elem.attrib.get("properties", "")
             if not item_id or not href:
                 continue
-            rel_path = _join_epub_path(content_dir, href)
+            rel_path = join_epub_path(content_dir, href)
             item_info = {
                 "id": item_id,
                 "href": href,
@@ -416,7 +467,7 @@ def inspect_epub(
                 enc = enc_match.group(1).decode("ascii", errors="ignore").lower()
                 if enc not in ("utf-8", "utf8"):
                     non_utf8_files.append(rel_path)
-            text = raw.decode("utf-8", errors="replace")
+            text = read_xml_text(abs_path)
             if len(_DIV_PARA_RE.findall(text)) >= 2:
                 layout_issues.append(
                     LayoutIssue(

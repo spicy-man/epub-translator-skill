@@ -7,8 +7,9 @@ import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
+from urllib.parse import unquote
 
-from .epub_io import classify_spine_role, locate_opf, parse_guide_roles
+from .epub_io import classify_spine_role, join_epub_path, locate_opf, parse_guide_roles, parse_xml_file
 from .naming import normalize_language
 from .types import (
     FileReview,
@@ -295,11 +296,11 @@ def _resolve_link_target(source_rel: str, href: str) -> Tuple[str, str]:
         path_part, frag = href.split("#", 1)
     else:
         path_part, frag = href, ""
+    decoded_frag = unquote(frag)
     if not path_part:
-        return source_rel, frag
+        return source_rel, decoded_frag
     src_dir = posixpath.dirname(source_rel)
-    joined = posixpath.join(src_dir, path_part) if src_dir else path_part
-    return posixpath.normpath(joined), frag
+    return join_epub_path(src_dir, path_part), decoded_frag
 
 
 def _collect_links_recursive(
@@ -427,8 +428,8 @@ def analyze_cross_file_consistency(
         if not orig_abs.is_file() or not trans_abs.is_file():
             continue
         try:
-            orig_root = ET.fromstring(orig_abs.read_text(encoding="utf-8", errors="replace"))
-            trans_root = ET.fromstring(trans_abs.read_text(encoding="utf-8", errors="replace"))
+            orig_root = parse_xml_file(orig_abs)
+            trans_root = parse_xml_file(trans_abs)
         except ET.ParseError:
             continue
 
@@ -498,8 +499,8 @@ def analyze_cross_file_consistency(
         if not orig_toc.is_file() or not trans_toc.is_file():
             continue
         try:
-            o_root = ET.fromstring(orig_toc.read_text(encoding="utf-8", errors="replace"))
-            t_root = ET.fromstring(trans_toc.read_text(encoding="utf-8", errors="replace"))
+            o_root = parse_xml_file(orig_toc)
+            t_root = parse_xml_file(trans_toc)
         except ET.ParseError:
             continue
 
@@ -570,8 +571,8 @@ def analyze_cross_file_consistency(
         if not orig_abs.is_file() or not trans_abs.is_file():
             continue
         try:
-            o_root = ET.fromstring(orig_abs.read_text(encoding="utf-8", errors="replace"))
-            t_root = ET.fromstring(trans_abs.read_text(encoding="utf-8", errors="replace"))
+            o_root = parse_xml_file(orig_abs)
+            t_root = parse_xml_file(trans_abs)
         except ET.ParseError:
             continue
 
@@ -687,7 +688,7 @@ def review_translations(
             props = elem.attrib.get("properties", "")
             if not iid or not href:
                 continue
-            rel = posixpath.normpath(posixpath.join(content_dir, href)) if content_dir else posixpath.normpath(href)
+            rel = join_epub_path(content_dir, href)
             manifest_by_id[iid] = {"rel": rel, "mt": mt}
             if mt == "application/x-dtbncx+xml":
                 toc_ncx = rel
@@ -782,8 +783,8 @@ def review_translations(
         pairs = heading_index.get(rel, [])
         if role == SpineRole.TOC and not pairs:
             try:
-                o_root = ET.fromstring((work_root / rel).read_text(encoding="utf-8", errors="replace"))
-                t_root = ET.fromstring((translated_root / rel).read_text(encoding="utf-8", errors="replace"))
+                o_root = parse_xml_file(work_root / rel)
+                t_root = parse_xml_file(translated_root / rel)
                 pairs = _pair_headings(o_root, t_root)
             except ET.ParseError:
                 pairs = []

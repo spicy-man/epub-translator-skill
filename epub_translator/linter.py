@@ -11,7 +11,16 @@ import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from .epub_io import DC_NS, classify_spine_role, locate_opf, parse_guide_roles
+from .epub_io import (
+    DC_NS,
+    classify_spine_role,
+    join_epub_path,
+    locate_opf,
+    parse_guide_roles,
+    parse_xml_file,
+    parse_xml_text,
+    read_xml_text,
+)
 from .naming import is_valid_bcp47, normalize_language
 from .review import _collect_toc_links_from_xhtml, analyze_cross_file_consistency
 from .types import LanguageSpec, LintIssue, LintReport, OutputMode, SpineRole
@@ -110,7 +119,7 @@ def _extract_attrs(root: ET.Element, attr_name: str) -> List[str]:
 
 def _extract_linked_stylesheets(xhtml_path: Path, xhtml_rel: str) -> List[str]:
     try:
-        root = ET.fromstring(xhtml_path.read_text(encoding="utf-8", errors="replace"))
+        root = parse_xml_file(xhtml_path)
     except ET.ParseError:
         return []
     base_dir = posixpath.dirname(xhtml_rel)
@@ -121,8 +130,7 @@ def _extract_linked_stylesheets(xhtml_path: Path, xhtml_rel: str) -> List[str]:
         rel_tokens = {tok.lower() for tok in elem.attrib.get("rel", "").split()}
         href = (elem.attrib.get("href") or "").strip()
         if "stylesheet" in rel_tokens and href and not href.startswith(("http://", "https://")):
-            clean_href = href.split("#", 1)[0]
-            resolved = posixpath.normpath(posixpath.join(base_dir, clean_href)) if base_dir else posixpath.normpath(clean_href)
+            resolved = join_epub_path(base_dir, href)
             linked.append(resolved)
     return linked
 
@@ -139,14 +147,14 @@ def lint_xhtml_pair(
     errors: List[LintIssue] = []
     warnings: List[LintIssue] = []
 
-    raw = trans_path.read_text(encoding="utf-8", errors="replace")
+    raw = read_xml_text(trans_path)
     if "</html>" not in raw.lower():
         errors.append(
             LintIssue("error", "XHTML_TRUNCATED", rel_name, "Missing closing </html> tag.")
         )
 
     try:
-        trans_root = ET.fromstring(raw)
+        trans_root = parse_xml_text(raw)
     except ET.ParseError as exc:
         errors.append(
             LintIssue("error", "XHTML_INVALID_XML", rel_name, f"Malformed XML: {exc}")
@@ -154,7 +162,7 @@ def lint_xhtml_pair(
         return errors, warnings
 
     try:
-        orig_root = ET.fromstring(orig_path.read_text(encoding="utf-8", errors="replace"))
+        orig_root = parse_xml_file(orig_path)
     except ET.ParseError:
         orig_root = None
 
@@ -563,8 +571,8 @@ def lint_toc_ncx(
     rel = trans_ncx.name
 
     try:
-        orig_root = ET.parse(orig_ncx).getroot()
-        trans_root = ET.parse(trans_ncx).getroot()
+        orig_root = parse_xml_file(orig_ncx)
+        trans_root = parse_xml_file(trans_ncx)
     except ET.ParseError as exc:
         errors.append(LintIssue("error", "NCX_INVALID_XML", rel, f"Malformed NCX XML: {exc}"))
         return errors, warnings
@@ -605,8 +613,8 @@ def lint_toc_xhtml(
     rel = trans_toc.name
 
     try:
-        orig_root = ET.parse(orig_toc).getroot()
-        trans_root = ET.parse(trans_toc).getroot()
+        orig_root = parse_xml_file(orig_toc)
+        trans_root = parse_xml_file(trans_toc)
     except ET.ParseError as exc:
         errors.append(LintIssue("error", "TOC_INVALID_XML", rel, f"Malformed TOC XHTML: {exc}"))
         return errors, warnings
@@ -731,7 +739,7 @@ def lint_epub(
                 href = elem.attrib.get("href", "")
                 mt = elem.attrib.get("media-type", "")
                 props = elem.attrib.get("properties", "")
-                rel = posixpath.normpath(posixpath.join(out_cdir, href)) if out_cdir else posixpath.normpath(href)
+                rel = join_epub_path(out_cdir, href)
                 manifest[iid] = {"rel": rel, "mt": mt, "props": props}
                 if mt == "application/x-dtbncx+xml":
                     toc_ncx = rel
