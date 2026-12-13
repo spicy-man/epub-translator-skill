@@ -72,6 +72,7 @@ class CssProfile:
     small_note_selectors: List[str] = field(default_factory=list)
     italic_heading_selectors: List[str] = field(default_factory=list)
     tight_list_selectors: List[str] = field(default_factory=list)
+    has_excluded_bare_p: bool = False
 
 
 def is_chinese_lang(lang_spec: LanguageSpec) -> bool:
@@ -313,6 +314,8 @@ def analyze_css(css_text: str) -> CssProfile:
             p_sel = f"p{selector}"
             _append_unique(profile.body_paragraph_selectors, p_sel)
             body_set.add(p_sel)
+        elif selector.lower() == "p":
+            profile.has_excluded_bare_p = True
 
     for selector, decls in merged.items():
         sel_lower = selector.lower()
@@ -359,21 +362,24 @@ def build_cjk_typography_css(css_text: str, lang_spec: LanguageSpec) -> str:
         return ""
 
     profile = analyze_css(css_text)
-    body_sels = profile.body_paragraph_selectors or ["p"]
+    body_sels = profile.body_paragraph_selectors
+    if not body_sels and not profile.has_excluded_bare_p:
+        body_sels = ["p"]
     small_sels = [f"{sel} > small:first-child" for sel in body_sels]
 
     lines = [
         f"\n{CJK_TYPOGRAPHY_MARKER}",
         "body { line-height: 1.6; -webkit-hyphens: none; hyphens: none; }",
-        (
+    ]
+    if body_sels:
+        lines.append(
             f"{', '.join(body_sels)} {{ line-height: 1.6; text-indent: 2em; "
             "margin-bottom: 0.55em; text-align: justify; orphans: 2; widows: 2; }"
-        ),
-        (
+        )
+        lines.append(
             f"{', '.join(small_sels)} {{ font-size: 1em; font-variant: normal; "
             "text-transform: none; }"
-        ),
-    ]
+        )
     if profile.small_note_selectors:
         lines.append(
             f"{', '.join(profile.small_note_selectors)} {{ font-size: 0.88em; line-height: 1.55; }}"

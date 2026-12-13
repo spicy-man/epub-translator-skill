@@ -1783,7 +1783,6 @@ class TestCjkTypography(unittest.TestCase):
             self.assertNotIn("p.TPAU", by_code["CSS_SHORT_CJK_INDENT"])
             self.assertNotIn("p.DED", by_code["CSS_SHORT_CJK_INDENT"])
 
-            # Non-body centered/caption/dedication rules alone must not trigger layout issues.
             non_body_only = (
                 "p.CAP { font-size: 0.85em; text-align: center; margin-bottom: 0em; line-height: 1.1; }\n"
                 "p.TPAU { font-size: 1.2em; text-align: center; margin-bottom: 0em; }\n"
@@ -1826,12 +1825,10 @@ class TestCjkTypography(unittest.TestCase):
             self.assertIn("h2.BMH1 { font-style: normal; }", out_css)
             self.assertIn(".bl-list { line-height: 1.6; margin-bottom: 0.35em; }", out_css)
             self.assertIn('em, i { font-style: normal; font-family: "Kaiti SC", "STKaiti", "KaiTi", "FangSong", serif; }', out_css)
-            # Non-body selectors must not be targeted in the body override block.
             injected_block = out_css.split(CJK_TYPOGRAPHY_MARKER, 1)[1]
             for excluded in ("p.CAP", "p.TPAU", "p.DED", "sup"):
                 self.assertNotIn(excluded, injected_block)
 
-            # Re-packaging with already-injected CSS must be idempotent.
             css_trans = work / "_translated" / "OEBPS" / "Styles" / "main.css"
             css_trans.parent.mkdir(parents=True, exist_ok=True)
             css_trans.write_text(out_css, encoding="utf-8")
@@ -1877,19 +1874,16 @@ class TestCjkTypography(unittest.TestCase):
             work = root / "_work" / "OptOut_work"
             inspect_epub(src, work)
 
-            # 1) cjk_typography=False
             out_disabled = package_epub(
                 work, src, "zh-CN", OutputMode.PURE, root / "output", cjk_typography=False
             )
             with zipfile.ZipFile(out_disabled, "r") as zf:
                 self.assertNotIn(CJK_TYPOGRAPHY_MARKER, zf.read("OEBPS/Styles/main.css").decode("utf-8"))
 
-            # 2) target_lang="en"
             out_en = package_epub(work, src, "en", OutputMode.PURE, root / "output")
             with zipfile.ZipFile(out_en, "r") as zf:
                 self.assertNotIn(CJK_TYPOGRAPHY_MARKER, zf.read("OEBPS/Styles/main.css").decode("utf-8"))
 
-            # 3) bilingual mode
             out_bi = package_epub(work, src, "zh-CN", OutputMode.BILINGUAL, root / "output")
             with zipfile.ZipFile(out_bi, "r") as zf:
                 bi_css = zf.read("OEBPS/Styles/main.css").decode("utf-8")
@@ -1924,6 +1918,20 @@ class TestCjkTypography(unittest.TestCase):
             self.assertTrue(out_file.is_file())
             with zipfile.ZipFile(out_file, "r") as zf:
                 self.assertNotIn(CJK_TYPOGRAPHY_MARKER, zf.read("OEBPS/Styles/main.css").decode("utf-8"))
+
+    def test_package_pure_zh_does_not_clobber_centered_bare_p_stylesheet(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cover_css = "p { text-align: center; text-indent: 0; }\n"
+            src = self._make_publisher_epub(root / "input" / "CoverCss.epub", cover_css)
+            work = root / "_work" / "CoverCss_work"
+            inspect_epub(src, work)
+            out = package_epub(work, src, "zh-CN", OutputMode.PURE, root / "output")
+            with zipfile.ZipFile(out, "r") as zf:
+                out_css = zf.read("OEBPS/Styles/main.css").decode("utf-8")
+            injected = out_css.split(CJK_TYPOGRAPHY_MARKER, 1)[1]
+            self.assertNotIn("text-indent: 2em", injected)
+            self.assertNotIn("text-align: justify", injected)
 
 
 if __name__ == "__main__":
