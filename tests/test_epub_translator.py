@@ -6,6 +6,7 @@ import contextlib
 import io
 import tempfile
 import unittest
+from unittest import mock
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -266,6 +267,41 @@ class TestInspectionAndPlanning(unittest.TestCase):
             plan_done = plan_batches(inspect_epub(epub, work))
             self.assertEqual(plan_done.phase, "done")
             self.assertEqual(plan_done.mode, "none")
+
+    def test_inspect_and_plan_reuse_unpacked_workdir_until_source_changes_or_forced(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "_work" / "cached_book"
+            epub = create_sample_epub(root / "input" / "cached.epub")
+
+            inspect_epub(epub, work)
+            self.assertTrue((work / ".unpack_stamp.json").is_file())
+
+            with mock.patch("epub_translator.epub_io.unpack_epub", side_effect=AssertionError("should not re-unpack")):
+                info2 = inspect_epub(epub, work)
+                self.assertEqual(len(info2.spine), 2)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = cli_main(["--repo-root", str(root), "plan", str(epub), "--work-dir", str(work)])
+                self.assertEqual(rc, 0)
+
+            with mock.patch("epub_translator.epub_io.unpack_epub", wraps=__import__("epub_translator.epub_io", fromlist=["unpack_epub"]).unpack_epub) as spy:
+                inspect_epub(epub, work, force_unpack=True)
+                self.assertEqual(spy.call_count, 1)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = cli_main(["--repo-root", str(root), "plan", str(epub), "--work-dir", str(work), "--force-unpack"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(spy.call_count, 2)
+
+                # Changing source file triggers automatic re-unpack
+                create_sample_epub(epub, with_layout_issues=True)
+                info3 = inspect_epub(epub, work)
+                self.assertEqual(spy.call_count, 3)
+                self.assertTrue(bool(info3.layout_issues))
+
+            # Stamp file must never leak into packaged ePub
+            out = package_epub(work, epub, "zh-CN", OutputMode.PURE, root / "output")
+            with zipfile.ZipFile(out, "r") as zf:
+                self.assertNotIn(".unpack_stamp.json", zf.namelist())
 
 
 class TestTransformsAndLinter(unittest.TestCase):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import posixpath
 import re
 import xml.etree.ElementTree as ET
@@ -109,6 +110,7 @@ _BACKMATTER_EPUB_TYPES = {
     "glossary",
 }
 _OPS_TYPE_ATTR = "{http://www.idpf.org/2007/ops}type"
+_UNPACK_STAMP_NAME = ".unpack_stamp.json"
 
 
 def parse_guide_roles(root: ET.Element, content_dir: str) -> Dict[str, str]:
@@ -200,6 +202,32 @@ def _join_epub_path(content_dir: str, href: str) -> str:
     return posixpath.normpath(posixpath.join(content_dir, clean_href))
 
 
+def _source_fingerprint(source_path: Path) -> Dict[str, object]:
+    stat = source_path.stat()
+    return {
+        "source_path": str(source_path.resolve()),
+        "size": stat.st_size,
+        "mtime_ns": stat.st_mtime_ns,
+    }
+
+
+def _can_reuse_unpacked(source_path: Path, work_dir: Path) -> bool:
+    if not source_path.is_file() or source_path.suffix.lower() != ".epub":
+        return False
+    work_root = work_dir.resolve()
+    stamp_path = work_root / _UNPACK_STAMP_NAME
+    if not stamp_path.is_file() or not (work_root / "META-INF" / "container.xml").is_file():
+        return False
+    try:
+        recorded = json.loads(stamp_path.read_text(encoding="utf-8"))
+        if recorded != _source_fingerprint(source_path):
+            return False
+        opf_rel, _ = locate_opf(work_root)
+        return (work_root / opf_rel).is_file()
+    except (OSError, json.JSONDecodeError, ET.ParseError, EpubError):
+        return False
+
+
 def unpack_epub(source_path: Path, work_dir: Path) -> Path:
     if not source_path.is_file():
         raise EpubError(f"File not found: {source_path}")
@@ -223,6 +251,10 @@ def unpack_epub(source_path: Path, work_dir: Path) -> Path:
         raise EpubError("Invalid ePub: missing META-INF/container.xml")
 
     _check_drm(work_root)
+    (work_root / _UNPACK_STAMP_NAME).write_text(
+        json.dumps(_source_fingerprint(source_path), ensure_ascii=False),
+        encoding="utf-8",
+    )
     return work_root
 
 
@@ -274,8 +306,16 @@ def is_valid_translated_file(path: Path, *, expected_root: str) -> bool:
     return root.tag.split("}", 1)[-1].lower() == expected_root
 
 
-def inspect_epub(source_path: Path, work_dir: Path) -> EpubInspection:
-    work_root = unpack_epub(source_path, work_dir)
+def inspect_epub(
+    source_path: Path,
+    work_dir: Path,
+    *,
+    force_unpack: bool = False,
+) -> EpubInspection:
+    if not force_unpack and _can_reuse_unpacked(source_path, work_dir):
+        work_root = work_dir.resolve()
+    else:
+        work_root = unpack_epub(source_path, work_dir)
     opf_rel, content_dir = locate_opf(work_root)
     opf_abs = work_root / opf_rel
     if not opf_abs.is_file():

@@ -19,7 +19,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo_root).resolve()
     source_path = resolve_input_path(args.source, repo_root)
     work_dir = Path(args.work_dir).resolve() if args.work_dir else build_work_dir(source_path, repo_root)
-    inspection = inspect_epub(source_path, work_dir)
+    inspection = inspect_epub(source_path, work_dir, force_unpack=args.force_unpack)
     print(json.dumps(inspection.to_dict(), ensure_ascii=False, indent=2))
     return 0
 
@@ -28,7 +28,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo_root).resolve()
     source_path = resolve_input_path(args.source, repo_root)
     work_dir = Path(args.work_dir).resolve() if args.work_dir else build_work_dir(source_path, repo_root)
-    inspection = inspect_epub(source_path, work_dir)
+    inspection = inspect_epub(source_path, work_dir, force_unpack=args.force_unpack)
     plan = plan_batches(
         inspection,
         max_workers=args.max_workers,
@@ -117,11 +117,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins = sub.add_parser("inspect", help="Unpack and inspect an ePub (manifest, spine, DRM, layout issues).")
     p_ins.add_argument("source", help="Path or filename in input/")
     p_ins.add_argument("--work-dir", help="Optional custom work directory")
+    p_ins.add_argument("--force-unpack", action="store_true", help="Re-extract source ePub even if work_dir is up to date")
     p_ins.set_defaults(func=_cmd_inspect)
 
     p_plan = sub.add_parser("plan", help="Compute phased (body -> backmatter -> toc) parallel batch assignments for untranslated chapters.")
     p_plan.add_argument("source", help="Path or filename in input/")
     p_plan.add_argument("--work-dir", help="Optional custom work directory")
+    p_plan.add_argument("--force-unpack", action="store_true", help="Re-extract source ePub even if work_dir is up to date")
     p_plan.add_argument("--max-workers", type=int, default=3)
     p_plan.add_argument("--max-files", type=int, default=3)
     p_plan.add_argument("--max-bytes", type=int, default=200_000)
