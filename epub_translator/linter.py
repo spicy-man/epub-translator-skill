@@ -21,6 +21,66 @@ _FORBIDDEN_ARCHIVE_PARTS = {"_translation_work", "_translated", "_staging", "__p
 _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 _LATIN_WORD_RE = re.compile(r"[A-Za-z]{3,}")
 _UTC_ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+_BILINGUAL_SEP_RE = re.compile(r"(?:/|\||—|–|\s-\s|\(|（|\[|【)")
+_WS_COLLAPSE_RE = re.compile(r"\s+")
+_CJK_LANG_CODES = {"zh", "ja", "ko"}
+
+
+def _norm_ws(text: str) -> str:
+    return _WS_COLLAPSE_RE.sub(" ", text).strip()
+
+
+def _check_html_lang(
+    trans_root: ET.Element,
+    rel_name: str,
+    lang_spec: Optional[LanguageSpec],
+) -> List[LintIssue]:
+    if lang_spec is None:
+        return []
+    errors: List[LintIssue] = []
+    html_lang = trans_root.attrib.get("lang", "")
+    xml_lang = trans_root.attrib.get("{http://www.w3.org/XML/1998/namespace}lang", "")
+    expected_prefix = lang_spec.short_code.lower()
+    if html_lang and not html_lang.lower().startswith(expected_prefix):
+        errors.append(
+            LintIssue(
+                "error",
+                "XHTML_LANG_MISMATCH",
+                rel_name,
+                f"<html lang={html_lang!r}> does not match target language {lang_spec.bcp47!r}.",
+            )
+        )
+    if xml_lang and not xml_lang.lower().startswith(expected_prefix):
+        errors.append(
+            LintIssue(
+                "error",
+                "XHTML_XMLLANG_MISMATCH",
+                rel_name,
+                f"<html xml:lang={xml_lang!r}> does not match target language {lang_spec.bcp47!r}.",
+            )
+        )
+    return errors
+
+
+def _is_bilingual_concat(
+    orig_text: str,
+    trans_text: str,
+    lang_spec: Optional[LanguageSpec],
+) -> bool:
+    if lang_spec is None:
+        return False
+    o_norm = _norm_ws(orig_text)
+    t_norm = _norm_ws(trans_text)
+    if len(o_norm) < 6 or o_norm == t_norm or o_norm not in t_norm:
+        return False
+    if lang_spec.short_code in _CJK_LANG_CODES:
+        return bool(_CJK_RE.search(t_norm))
+    if _CJK_RE.search(o_norm) and _LATIN_WORD_RE.search(t_norm):
+        return True
+    remainder = t_norm.replace(o_norm, " ", 1).strip()
+    if len(_LATIN_WORD_RE.findall(remainder)) < 2:
+        return False
+    return bool(_BILINGUAL_SEP_RE.search(t_norm)) or len(t_norm) >= int(len(o_norm) * 1.6)
 
 
 def _local(tag: str) -> str:
@@ -99,28 +159,7 @@ def lint_xhtml_pair(
         orig_root = None
 
     # 1. Check <html lang / xml:lang>
-    if lang_spec is not None:
-        html_lang = trans_root.attrib.get("lang", "")
-        xml_lang = trans_root.attrib.get("{http://www.w3.org/XML/1998/namespace}lang", "")
-        expected_prefix = lang_spec.short_code.lower()
-        if html_lang and not html_lang.lower().startswith(expected_prefix):
-            errors.append(
-                LintIssue(
-                    "error",
-                    "XHTML_LANG_MISMATCH",
-                    rel_name,
-                    f"<html lang={html_lang!r}> does not match target language {lang_spec.bcp47!r}.",
-                )
-            )
-        if xml_lang and not xml_lang.lower().startswith(expected_prefix):
-            errors.append(
-                LintIssue(
-                    "error",
-                    "XHTML_XMLLANG_MISMATCH",
-                    rel_name,
-                    f"<html xml:lang={xml_lang!r}> does not match target language {lang_spec.bcp47!r}.",
-                )
-            )
+    errors.extend(_check_html_lang(trans_root, rel_name, lang_spec))
 
     if orig_root is not None:
         # 2. Check <pre>/<code> preservation
@@ -183,17 +222,12 @@ def lint_xhtml_pair(
                 )
             )
 
-        # 3b. Check <img alt> is not concatenating original English + CJK translation
-        if lang_spec is not None and lang_spec.short_code in ("zh", "ja", "ko"):
+        # 3b. Check <img alt> is not concatenating original + translation
+        if lang_spec is not None:
             orig_alts = _extract_attrs(orig_root, "alt")
             trans_alts = _extract_attrs(trans_root, "alt")
             for o_alt, t_alt in zip(orig_alts, trans_alts):
-                if (
-                    len(o_alt) >= 6
-                    and o_alt in t_alt
-                    and o_alt != t_alt
-                    and _CJK_RE.search(t_alt)
-                ):
+                if _is_bilingual_concat(o_alt, t_alt, lang_spec):
                     errors.append(
                         LintIssue(
                             "error",
@@ -204,16 +238,11 @@ def lint_xhtml_pair(
                     )
 
         # 3c. Internal HTML TOC pages must not concatenate original + translation in links
-        if is_toc and lang_spec is not None and lang_spec.short_code in ("zh", "ja", "ko"):
+        if is_toc and lang_spec is not None:
             o_links = _collect_toc_links_from_xhtml(orig_root, rel_name, is_nav_toc=False)
             t_links = _collect_toc_links_from_xhtml(trans_root, rel_name, is_nav_toc=False)
             for (_, _, o_txt), (_, _, t_txt) in zip(o_links, t_links):
-                if (
-                    len(o_txt) >= 6
-                    and o_txt in t_txt
-                    and o_txt != t_txt
-                    and _CJK_RE.search(t_txt)
-                ):
+                if _is_bilingual_concat(o_txt, t_txt, lang_spec):
                     errors.append(
                         LintIssue(
                             "error",
@@ -252,33 +281,127 @@ def lint_xhtml_pair(
                     )
                 )
 
-        # 5. Completeness check for CJK target languages
-        if lang_spec is not None and lang_spec.short_code in ("zh", "ja", "ko") and paragraphs:
-            cjk_paras = sum(1 for p in paragraphs if _CJK_RE.search(p))
-            if cjk_paras == 0:
-                errors.append(
-                    LintIssue(
-                        "error",
-                        "UNTRANSLATED_CHAPTER",
-                        rel_name,
-                        f"No {lang_spec.bcp47} text found in body paragraphs.",
-                    )
-                )
-            elif mode == OutputMode.PURE:
-                untranslated = [
-                    p
-                    for p in paragraphs
-                    if not _CJK_RE.search(p) and len(_LATIN_WORD_RE.findall(p)) >= 8
-                ]
-                if untranslated:
+        # 5. Completeness check for CJK and non-CJK target languages
+        if lang_spec is not None and paragraphs:
+            if lang_spec.short_code in _CJK_LANG_CODES:
+                cjk_paras = sum(1 for p in paragraphs if _CJK_RE.search(p))
+                if cjk_paras == 0:
                     errors.append(
                         LintIssue(
                             "error",
-                            "PARTIAL_UNTRANSLATED_PARAGRAPHS",
+                            "UNTRANSLATED_CHAPTER",
                             rel_name,
-                            f"{len(untranslated)} paragraph(s) still appear untranslated in pure mode.",
+                            f"No {lang_spec.bcp47} text found in body paragraphs.",
                         )
                     )
+                elif mode == OutputMode.PURE:
+                    untranslated = [
+                        p
+                        for p in paragraphs
+                        if not _CJK_RE.search(p) and len(_LATIN_WORD_RE.findall(p)) >= 8
+                    ]
+                    if untranslated:
+                        errors.append(
+                            LintIssue(
+                                "error",
+                                "PARTIAL_UNTRANSLATED_PARAGRAPHS",
+                                rel_name,
+                                f"{len(untranslated)} paragraph(s) still appear untranslated in pure mode.",
+                            )
+                        )
+            elif orig_root is not None:
+                orig_body = None
+                for elem in orig_root.iter():
+                    if _local(elem.tag).lower() == "body":
+                        orig_body = elem
+                        break
+                orig_paragraphs = (
+                    [
+                        _collect_text(e)
+                        for e in orig_body.iter()
+                        if _local(e.tag).lower() in ("p", "h1", "h2", "h3", "h4", "li", "blockquote")
+                        and len(_collect_text(e)) >= 15
+                    ]
+                    if orig_body is not None
+                    else []
+                )
+                source_has_cjk = any(_CJK_RE.search(p) for p in orig_paragraphs)
+                if source_has_cjk:
+                    translated_latin = sum(
+                        1 for p in paragraphs if not _CJK_RE.search(p) and len(_LATIN_WORD_RE.findall(p)) >= 2
+                    )
+                    if translated_latin == 0 and any(_CJK_RE.search(p) for p in paragraphs):
+                        errors.append(
+                            LintIssue(
+                                "error",
+                                "UNTRANSLATED_CHAPTER",
+                                rel_name,
+                                f"No {lang_spec.bcp47} translation found; source CJK text remains untranslated.",
+                            )
+                        )
+                    elif mode == OutputMode.PURE:
+                        leftover_cjk = [p for p in paragraphs if len(_CJK_RE.findall(p)) >= 6]
+                        if leftover_cjk:
+                            errors.append(
+                                LintIssue(
+                                    "error",
+                                    "PARTIAL_UNTRANSLATED_PARAGRAPHS",
+                                    rel_name,
+                                    f"{len(leftover_cjk)} paragraph(s) still contain untranslated CJK text in pure mode.",
+                                )
+                            )
+                elif mode == OutputMode.PURE:
+                    long_orig = [
+                        _norm_ws(p)
+                        for p in orig_paragraphs
+                        if len(_norm_ws(p)) >= 30 and len(_LATIN_WORD_RE.findall(p)) >= 5
+                    ]
+                    norm_trans_set = {_norm_ws(p) for p in paragraphs}
+                    if long_orig and all(p in norm_trans_set for p in long_orig):
+                        errors.append(
+                            LintIssue(
+                                "error",
+                                "UNTRANSLATED_CHAPTER",
+                                rel_name,
+                                f"Body paragraphs are identical to the source text (expected {lang_spec.bcp47}).",
+                            )
+                        )
+                    else:
+                        unchanged = [
+                            p
+                            for p in long_orig
+                            if len(p) >= 40 and len(_LATIN_WORD_RE.findall(p)) >= 7 and p in norm_trans_set
+                        ]
+                        if unchanged:
+                            errors.append(
+                                LintIssue(
+                                    "error",
+                                    "PARTIAL_UNTRANSLATED_PARAGRAPHS",
+                                    rel_name,
+                                    f"{len(unchanged)} paragraph(s) remain identical to source text in pure mode.",
+                                )
+                            )
+                elif mode == OutputMode.BILINGUAL and not is_toc:
+                    orig_norm_set = {
+                        _norm_ws(p)
+                        for p in orig_paragraphs
+                        if len(_norm_ws(p)) >= 30 and len(_LATIN_WORD_RE.findall(p)) >= 5
+                    }
+                    trans_blocks = [
+                        _norm_ws(_collect_text(e))
+                        for e in body.iter()
+                        if "translated" in e.attrib.get("class", "").split()
+                        and len(_norm_ws(_collect_text(e))) >= 30
+                    ]
+                    if orig_norm_set and trans_blocks and all(t in orig_norm_set for t in trans_blocks):
+                        errors.append(
+                            LintIssue(
+                                "error",
+                                "UNTRANSLATED_CHAPTER",
+                                rel_name,
+                                f"All .translated blocks are identical to the source text (expected {lang_spec.bcp47}).",
+                            )
+                        )
 
     return errors, warnings
 
@@ -460,14 +583,9 @@ def lint_toc_ncx(
         _collect_text(e) for e in trans_root.iter() if _local(e.tag) == "text"
     ]
     # Check TOC does NOT concatenate original + translation (pure translated only!)
-    if lang_spec is not None and lang_spec.short_code in ("zh", "ja", "ko"):
+    if lang_spec is not None:
         for orig_lbl, trans_lbl in zip(orig_labels, trans_labels):
-            if (
-                len(orig_lbl) >= 6
-                and orig_lbl in trans_lbl
-                and orig_lbl != trans_lbl
-                and _CJK_RE.search(trans_lbl)
-            ):
+            if _is_bilingual_concat(orig_lbl, trans_lbl, lang_spec):
                 errors.append(
                     LintIssue(
                         "error",
@@ -493,6 +611,8 @@ def lint_toc_xhtml(
         errors.append(LintIssue("error", "TOC_INVALID_XML", rel, f"Malformed TOC XHTML: {exc}"))
         return errors, warnings
 
+    errors.extend(_check_html_lang(trans_root, rel, lang_spec))
+
     orig_hrefs = _extract_attrs(orig_root, "href")
     trans_hrefs = _extract_attrs(trans_root, "href")
     if orig_hrefs != trans_hrefs:
@@ -505,7 +625,7 @@ def lint_toc_xhtml(
         for elem in root.iter():
             if _local(elem.tag) == "nav":
                 etype = elem.attrib.get("{http://www.idpf.org/2007/ops}type", "")
-                if etype == nav_type:
+                if nav_type in etype.split():
                     for a in elem.iter():
                         if _local(a.tag) == "a":
                             out.append(_collect_text(a))
@@ -522,23 +642,19 @@ def lint_toc_xhtml(
             )
         )
 
-    # toc entries must not concatenate original English + translation
-    if lang_spec is not None and lang_spec.short_code in ("zh", "ja", "ko"):
-        for o_txt, t_txt in zip(_nav_texts(orig_root, "toc"), _nav_texts(trans_root, "toc")):
-            if (
-                len(o_txt) >= 6
-                and o_txt in t_txt
-                and o_txt != t_txt
-                and _CJK_RE.search(t_txt)
-            ):
-                errors.append(
-                    LintIssue(
-                        "error",
-                        "TOC_BILINGUAL_CONCAT",
-                        rel,
-                        f"TOC nav entry must be translation-only, not concatenated: {t_txt!r}",
+    # toc and landmarks entries must not concatenate original + translation
+    if lang_spec is not None:
+        for nav_type in ("toc", "landmarks"):
+            for o_txt, t_txt in zip(_nav_texts(orig_root, nav_type), _nav_texts(trans_root, nav_type)):
+                if _is_bilingual_concat(o_txt, t_txt, lang_spec):
+                    errors.append(
+                        LintIssue(
+                            "error",
+                            "TOC_BILINGUAL_CONCAT",
+                            rel,
+                            f"TOC {nav_type} nav entry must be translation-only, not concatenated: {t_txt!r}",
+                        )
                     )
-                )
 
     return errors, warnings
 
@@ -701,10 +817,9 @@ def lint_epub(
             spine_roles=spine_roles,
             toc_ncx=toc_ncx,
             toc_xhtml=toc_xhtml,
-            check_untranslated_headings=(
-                lang_spec.short_code in ("zh", "ja", "ko") and mode == OutputMode.PURE
-            ),
+            check_untranslated_headings=(mode == OutputMode.PURE),
             bilingual=(mode == OutputMode.BILINGUAL),
+            target_lang=lang_spec.short_code,
         )
         for issue in cross_issues:
             if issue.severity == "error":
