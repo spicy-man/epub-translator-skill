@@ -24,6 +24,7 @@ from .types import (
     SpineItem,
     SpineRole,
 )
+from .typography import analyze_css
 
 CONTAINER_NS = "urn:oasis:names:tc:opendocument:xmlns:container"
 OPF_NS = "http://www.idpf.org/2007/opf"
@@ -482,7 +483,8 @@ def inspect_epub(
         if not css_abs.is_file():
             continue
         css_text = css_abs.read_text(encoding="utf-8", errors="replace")
-        if has_css_margin_zero(css_text):
+        profile = analyze_css(css_text)
+        if has_css_margin_zero(css_text) or profile.zero_margin_body_selectors:
             layout_issues.append(
                 LayoutIssue(
                     code="CSS_MARGIN_ZERO",
@@ -496,6 +498,24 @@ def inspect_epub(
                     code="CSS_SMALL_FONT_SIZE",
                     file=css_rel,
                     detail="CSS sets a small base font-size (<= 0.89rem).",
+                )
+            )
+        if profile.tight_line_height_selectors:
+            sels = ", ".join(profile.tight_line_height_selectors)
+            layout_issues.append(
+                LayoutIssue(
+                    code="CSS_TIGHT_LINE_HEIGHT",
+                    file=css_rel,
+                    detail=f"CSS sets tight line-height (< 1.45) on body selector(s): {sels}.",
+                )
+            )
+        if profile.short_indent_body_selectors:
+            sels = ", ".join(profile.short_indent_body_selectors)
+            layout_issues.append(
+                LayoutIssue(
+                    code="CSS_SHORT_CJK_INDENT",
+                    file=css_rel,
+                    detail=f"CSS sets short paragraph text-indent (< 1.8em) on body selector(s): {sels}.",
                 )
             )
 
