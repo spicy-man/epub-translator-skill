@@ -15,6 +15,8 @@ _IMPORTANT_RE = re.compile(r"\s*!important\s*$", re.IGNORECASE)
 _NUMBER_UNIT_RE = re.compile(r"^\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*([a-z%]*)\s*$", re.IGNORECASE)
 
 _BARE_OR_CLASSED_P_RE = re.compile(r"^p(?:\.([A-Za-z0-9_-]+))?$", re.IGNORECASE)
+_BARE_NOINDENT_CLASS_RE = re.compile(r"^\.(noindent|no-indent|first|first-para|firstpara)$", re.IGNORECASE)
+_LIST_ITEM_SELECTOR_RE = re.compile(r"^(?:li(?:\.[A-Za-z0-9_-]+)*|\.[A-Za-z0-9_-]*list[A-Za-z0-9_-]*)$", re.IGNORECASE)
 _NOTE_SELECTOR_RE = re.compile(r"^(?:(?:p|li)?\.([A-Za-z0-9_-]+))$", re.IGNORECASE)
 _HEADING_OR_LI_RE = re.compile(r"^(?:h[1-6]|li)(?:\.[A-Za-z0-9_-]+)*$", re.IGNORECASE)
 
@@ -69,6 +71,7 @@ class CssProfile:
     short_indent_body_selectors: List[str] = field(default_factory=list)
     small_note_selectors: List[str] = field(default_factory=list)
     italic_heading_selectors: List[str] = field(default_factory=list)
+    tight_list_selectors: List[str] = field(default_factory=list)
 
 
 def is_chinese_lang(lang_spec: LanguageSpec) -> bool:
@@ -306,6 +309,10 @@ def analyze_css(css_text: str) -> CssProfile:
         if _is_body_paragraph_rule(selector, decls):
             _append_unique(profile.body_paragraph_selectors, selector)
             body_set.add(selector)
+        elif _BARE_NOINDENT_CLASS_RE.match(selector):
+            p_sel = f"p{selector}"
+            _append_unique(profile.body_paragraph_selectors, p_sel)
+            body_set.add(p_sel)
 
     for selector, decls in merged.items():
         sel_lower = selector.lower()
@@ -339,6 +346,11 @@ def analyze_css(css_text: str) -> CssProfile:
             if fs_style in ("italic", "oblique"):
                 _append_unique(profile.italic_heading_selectors, selector)
 
+        if _LIST_ITEM_SELECTOR_RE.match(selector) and "line-height" in decls:
+            lh = _parse_line_height_ratio(decls["line-height"])
+            if lh is not None and 0 < lh < 1.45:
+                _append_unique(profile.tight_list_selectors, selector)
+
     return profile
 
 
@@ -369,6 +381,10 @@ def build_cjk_typography_css(css_text: str, lang_spec: LanguageSpec) -> str:
     if profile.italic_heading_selectors:
         lines.append(
             f"{', '.join(profile.italic_heading_selectors)} {{ font-style: normal; }}"
+        )
+    if profile.tight_list_selectors:
+        lines.append(
+            f"{', '.join(profile.tight_list_selectors)} {{ line-height: 1.65; margin-bottom: 0.35em; }}"
         )
     lines.append(
         'em, i { font-style: normal; font-family: "Kaiti SC", "STKaiti", "KaiTi", "FangSong", serif; }'

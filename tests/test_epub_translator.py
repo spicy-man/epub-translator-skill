@@ -1758,6 +1758,8 @@ class TestCjkTypography(unittest.TestCase):
         "li.BIB { font-size: 0.8rem; text-indent: -1.5em; margin-left: 1.5em; }\n"
         "sup { font-size: 0.7em; }\n"
         "h2.BMH1 { font-size: 1.2em; font-style: italic; }\n"
+        ".noindent { text-indent: 0em; }\n"
+        ".bl-list { text-indent: 0em; line-height: 1.3em; }\n"
     )
 
     def _make_publisher_epub(self, path: Path, css_text: str) -> Path:
@@ -1813,15 +1815,16 @@ class TestCjkTypography(unittest.TestCase):
             self.assertIn(CJK_TYPOGRAPHY_MARKER, out_css)
             self.assertIn("body { line-height: 1.7; -webkit-hyphens: none; hyphens: none; }", out_css)
             self.assertIn(
-                "p.TX, p.tni1 { line-height: 1.7; text-indent: 2em; margin-bottom: 0.45em; text-align: justify; orphans: 2; widows: 2; }",
+                "p.TX, p.tni1, p.noindent { line-height: 1.7; text-indent: 2em; margin-bottom: 0.45em; text-align: justify; orphans: 2; widows: 2; }",
                 out_css,
             )
             self.assertIn(
-                "p.TX > small:first-child, p.tni1 > small:first-child { font-size: 1em; font-variant: normal; text-transform: none; }",
+                "p.TX > small:first-child, p.tni1 > small:first-child, p.noindent > small:first-child { font-size: 1em; font-variant: normal; text-transform: none; }",
                 out_css,
             )
             self.assertIn("p.FN, li.BIB { font-size: 0.88em; line-height: 1.55; }", out_css)
             self.assertIn("h2.BMH1 { font-style: normal; }", out_css)
+            self.assertIn(".bl-list { line-height: 1.65; margin-bottom: 0.35em; }", out_css)
             self.assertIn('em, i { font-style: normal; font-family: "Kaiti SC", "STKaiti", "KaiTi", "FangSong", serif; }', out_css)
             # Non-body selectors must not be targeted in the body override block.
             injected_block = out_css.split(CJK_TYPOGRAPHY_MARKER, 1)[1]
