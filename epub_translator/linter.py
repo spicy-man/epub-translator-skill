@@ -11,7 +11,7 @@ import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from .epub_io import DC_NS, classify_spine_role, locate_opf, parse_guide_roles
+from .epub_io import DC_NS, classify_spine_role, join_epub_path, locate_opf, parse_guide_roles
 from .naming import is_valid_bcp47, normalize_language
 from .review import _collect_toc_links_from_xhtml, analyze_cross_file_consistency
 from .types import LanguageSpec, LintIssue, LintReport, OutputMode, SpineRole
@@ -121,8 +121,7 @@ def _extract_linked_stylesheets(xhtml_path: Path, xhtml_rel: str) -> List[str]:
         rel_tokens = {tok.lower() for tok in elem.attrib.get("rel", "").split()}
         href = (elem.attrib.get("href") or "").strip()
         if "stylesheet" in rel_tokens and href and not href.startswith(("http://", "https://")):
-            clean_href = href.split("#", 1)[0]
-            resolved = posixpath.normpath(posixpath.join(base_dir, clean_href)) if base_dir else posixpath.normpath(clean_href)
+            resolved = join_epub_path(base_dir, href)
             linked.append(resolved)
     return linked
 
@@ -731,7 +730,7 @@ def lint_epub(
                 href = elem.attrib.get("href", "")
                 mt = elem.attrib.get("media-type", "")
                 props = elem.attrib.get("properties", "")
-                rel = posixpath.normpath(posixpath.join(out_cdir, href)) if out_cdir else posixpath.normpath(href)
+                rel = join_epub_path(out_cdir, href)
                 manifest[iid] = {"rel": rel, "mt": mt, "props": props}
                 if mt == "application/x-dtbncx+xml":
                     toc_ncx = rel

@@ -7,8 +7,9 @@ import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
+from urllib.parse import unquote
 
-from .epub_io import classify_spine_role, locate_opf, parse_guide_roles
+from .epub_io import classify_spine_role, join_epub_path, locate_opf, parse_guide_roles
 from .naming import normalize_language
 from .types import (
     FileReview,
@@ -295,11 +296,11 @@ def _resolve_link_target(source_rel: str, href: str) -> Tuple[str, str]:
         path_part, frag = href.split("#", 1)
     else:
         path_part, frag = href, ""
+    decoded_frag = unquote(frag)
     if not path_part:
-        return source_rel, frag
+        return source_rel, decoded_frag
     src_dir = posixpath.dirname(source_rel)
-    joined = posixpath.join(src_dir, path_part) if src_dir else path_part
-    return posixpath.normpath(joined), frag
+    return join_epub_path(src_dir, path_part), decoded_frag
 
 
 def _collect_links_recursive(
@@ -687,7 +688,7 @@ def review_translations(
             props = elem.attrib.get("properties", "")
             if not iid or not href:
                 continue
-            rel = posixpath.normpath(posixpath.join(content_dir, href)) if content_dir else posixpath.normpath(href)
+            rel = join_epub_path(content_dir, href)
             manifest_by_id[iid] = {"rel": rel, "mt": mt}
             if mt == "application/x-dtbncx+xml":
                 toc_ncx = rel

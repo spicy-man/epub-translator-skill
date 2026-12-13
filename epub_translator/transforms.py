@@ -11,7 +11,7 @@ import zipfile
 from pathlib import Path
 from typing import List, Optional
 
-from .epub_io import DC_NS, OPF_NS, locate_opf, rewrite_scoped_layout_css
+from .epub_io import DC_NS, OPF_NS, join_epub_path, locate_opf, rewrite_scoped_layout_css
 from .naming import build_output_path, normalize_language
 from .types import EpubError, LanguageSpec, OutputMode
 
@@ -122,7 +122,7 @@ def optimize_reader_layout(staging_dir: Path, lang_spec: LanguageSpec) -> List[s
             continue
         href = elem.attrib.get("href", "")
         media_type = elem.attrib.get("media-type", "")
-        rel = posixpath.normpath(posixpath.join(content_dir, href)) if content_dir else posixpath.normpath(href)
+        rel = join_epub_path(content_dir, href)
         path = staging_dir / rel
         if not path.is_file():
             continue
@@ -162,7 +162,7 @@ def _inject_bilingual_css(staging_dir: Path, opf_rel: str, content_dir: str) -> 
         elif local == "item":
             href = elem.attrib.get("href", "")
             mt = elem.attrib.get("media-type", "")
-            rel = posixpath.normpath(posixpath.join(content_dir, href)) if content_dir else posixpath.normpath(href)
+            rel = join_epub_path(content_dir, href)
             if mt == "text/css":
                 css_items.append(staging_dir / rel)
             elif mt == "application/xhtml+xml" and "nav" not in elem.attrib.get("properties", "").split():

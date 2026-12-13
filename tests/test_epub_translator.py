@@ -1523,6 +1523,93 @@ class TestReviewAndCrossFileConsistency(unittest.TestCase):
             self.assertIn("PARTIAL_UNTRANSLATED_PARAGRAPHS", zh_codes)
             self.assertIn("UNTRANSLATED_HEADING", zh_codes)
 
+    def test_url_encoded_href_paths_work_across_inspect_review_package_and_lint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {
+                "META-INF/container.xml": (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                    '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'
+                ),
+                "OEBPS/content.opf": (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">'
+                    '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+                    '<dc:identifier id="id">urn:uuid:url-enc</dc:identifier>'
+                    '<dc:title>Encoded Paths</dc:title><dc:creator>Author</dc:creator>'
+                    '<dc:language>en</dc:language><dc:description>Desc.</dc:description></metadata>'
+                    '<manifest>'
+                    '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>'
+                    '<item id="css" href="Styles/my%20style.css" media-type="text/css"/>'
+                    '<item id="c1" href="Text/Chapter%201.xhtml" media-type="application/xhtml+xml"/>'
+                    '</manifest><spine toc="ncx"><itemref idref="c1"/></spine></package>'
+                ),
+                "OEBPS/Styles/my style.css": "body { font-family: serif; }\n",
+                "OEBPS/toc.ncx": (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">'
+                    '<head><meta name="dtb:uid" content="urn:uuid:url-enc"/></head>'
+                    '<docTitle><text>Encoded Paths</text></docTitle><navMap>'
+                    '<navPoint id="np-1" playOrder="1"><navLabel><text>Chapter One: Spaces</text></navLabel>'
+                    '<content src="Text/Chapter%201.xhtml"/></navPoint></navMap></ncx>'
+                ),
+                "OEBPS/Text/Chapter 1.xhtml": (
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">'
+                    '<head><title>Ch1</title><link rel="stylesheet" type="text/css" href="../Styles/my%20style.css"/></head>'
+                    '<body><h1>Chapter One: Spaces</h1>'
+                    '<p>This chapter lives at a filename containing spaces encoded in OPF and TOC hrefs.</p>'
+                    '</body></html>'
+                ),
+            }
+            src = _write_epub(root / "input" / "Encoded.epub", files)
+            work = root / "_work" / "Encoded_work"
+            info = inspect_epub(src, work)
+            self.assertEqual(info.spine[0].rel_path, "OEBPS/Text/Chapter 1.xhtml")
+            self.assertGreater(info.spine[0].size_bytes, 0)
+            self.assertEqual(info.css_files, ["OEBPS/Styles/my style.css"])
+
+            t_root = work / "_translated" / "OEBPS"
+            (t_root / "Text").mkdir(parents=True, exist_ok=True)
+            (t_root / "Text" / "Chapter 1.xhtml").write_text(
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">'
+                '<head><title>Ch1</title><link rel="stylesheet" type="text/css" href="../Styles/my%20style.css"/></head>'
+                '<body><h1>Chapter One: Spaces</h1><h1 class="translated">第一章：空格路径</h1>'
+                '<p>This chapter lives at a filename containing spaces encoded in OPF and TOC hrefs.</p>'
+                '<p class="translated">这一章位于一个文件名含空格且在目录中被百分号编码的路径下。</p>'
+                '</body></html>',
+                encoding="utf-8",
+            )
+            (t_root / "toc.ncx").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">'
+                '<head><meta name="dtb:uid" content="urn:uuid:url-enc"/></head>'
+                '<docTitle><text>编码路径</text></docTitle><navMap>'
+                '<navPoint id="np-1" playOrder="1"><navLabel><text>第一章：空格路径</text></navLabel>'
+                '<content src="Text/Chapter%201.xhtml"/></navPoint></navMap></ncx>',
+                encoding="utf-8",
+            )
+
+            rev = review_translations(work, target_lang="zh-CN", mode=OutputMode.BILINGUAL)
+            self.assertEqual([f.file for f in rev.reviewed_files], ["OEBPS/Text/Chapter 1.xhtml"])
+            self.assertEqual([i for i in rev.issues if i.severity == "error"], [])
+
+            update_opf_metadata(
+                opf_src=work / "OEBPS" / "content.opf",
+                opf_dst=t_root / "content.opf",
+                target_lang="zh-CN",
+                mode=OutputMode.BILINGUAL,
+                translated_title="编码路径",
+                translated_description="测试描述。",
+            )
+            out = package_epub(work, src, "zh-CN", OutputMode.BILINGUAL, root / "output")
+            with zipfile.ZipFile(out, "r") as zf:
+                self.assertIn(".translated", zf.read("OEBPS/Styles/my style.css").decode("utf-8"))
+            report = lint_epub(src, out, "zh-CN", OutputMode.BILINGUAL)
+            self.assertTrue(report.ok, f"Unexpected errors: {report.errors}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import unquote
 
 from .types import (
     BatchAssignment,
@@ -122,7 +123,7 @@ def parse_guide_roles(root: ET.Element, content_dir: str) -> Dict[str, str]:
             ref_type = (elem.attrib.get("type") or "").strip().lower()
             href = (elem.attrib.get("href") or "").strip()
             if ref_type and href:
-                roles[_join_epub_path(content_dir, href)] = ref_type
+                roles[join_epub_path(content_dir, href)] = ref_type
     return roles
 
 
@@ -195,8 +196,8 @@ def _classify_size(size_bytes: int) -> str:
     return "large"
 
 
-def _join_epub_path(content_dir: str, href: str) -> str:
-    clean_href = href.split("#", 1)[0]
+def join_epub_path(content_dir: str, href: str) -> str:
+    clean_href = unquote(href.split("#", 1)[0])
     if not content_dir:
         return posixpath.normpath(clean_href)
     return posixpath.normpath(posixpath.join(content_dir, clean_href))
@@ -286,7 +287,7 @@ def locate_opf(work_dir: Path) -> Tuple[str, str]:
         if elem.tag.endswith("rootfile"):
             full_path = elem.attrib.get("full-path")
             if full_path:
-                opf_rel = posixpath.normpath(full_path)
+                opf_rel = posixpath.normpath(unquote(full_path))
                 parent = posixpath.dirname(opf_rel)
                 return opf_rel, parent
     raise EpubError("Invalid container.xml: no <rootfile full-path=...> found")
@@ -343,7 +344,7 @@ def inspect_epub(
             props = elem.attrib.get("properties", "")
             if not item_id or not href:
                 continue
-            rel_path = _join_epub_path(content_dir, href)
+            rel_path = join_epub_path(content_dir, href)
             item_info = {
                 "id": item_id,
                 "href": href,
