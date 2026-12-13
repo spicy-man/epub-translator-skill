@@ -364,9 +364,9 @@ def build_cjk_typography_css(css_text: str, lang_spec: LanguageSpec) -> str:
 
     lines = [
         f"\n{CJK_TYPOGRAPHY_MARKER}",
-        "body { line-height: 1.65; -webkit-hyphens: none; hyphens: none; }",
+        "body { line-height: 1.6; -webkit-hyphens: none; hyphens: none; }",
         (
-            f"{', '.join(body_sels)} {{ line-height: 1.65; text-indent: 2em; "
+            f"{', '.join(body_sels)} {{ line-height: 1.6; text-indent: 2em; "
             "margin-bottom: 0.55em; text-align: justify; orphans: 2; widows: 2; }"
         ),
         (
@@ -384,7 +384,7 @@ def build_cjk_typography_css(css_text: str, lang_spec: LanguageSpec) -> str:
         )
     if profile.tight_list_selectors:
         lines.append(
-            f"{', '.join(profile.tight_list_selectors)} {{ line-height: 1.65; margin-bottom: 0.35em; }}"
+            f"{', '.join(profile.tight_list_selectors)} {{ line-height: 1.6; margin-bottom: 0.35em; }}"
         )
     lines.append(
         'em, i { font-style: normal; font-family: "Kaiti SC", "STKaiti", "KaiTi", "FangSong", serif; }'

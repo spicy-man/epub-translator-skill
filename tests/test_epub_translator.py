@@ -1813,9 +1813,9 @@ class TestCjkTypography(unittest.TestCase):
                 out_css = zf.read("OEBPS/Styles/main.css").decode("utf-8")
 
             self.assertIn(CJK_TYPOGRAPHY_MARKER, out_css)
-            self.assertIn("body { line-height: 1.65; -webkit-hyphens: none; hyphens: none; }", out_css)
+            self.assertIn("body { line-height: 1.6; -webkit-hyphens: none; hyphens: none; }", out_css)
             self.assertIn(
-                "p.TX, p.tni1, p.noindent { line-height: 1.65; text-indent: 2em; margin-bottom: 0.55em; text-align: justify; orphans: 2; widows: 2; }",
+                "p.TX, p.tni1, p.noindent { line-height: 1.6; text-indent: 2em; margin-bottom: 0.55em; text-align: justify; orphans: 2; widows: 2; }",
                 out_css,
             )
             self.assertIn(
@@ -1824,7 +1824,7 @@ class TestCjkTypography(unittest.TestCase):
             )
             self.assertIn("p.FN, li.BIB { font-size: 0.88em; line-height: 1.55; }", out_css)
             self.assertIn("h2.BMH1 { font-style: normal; }", out_css)
-            self.assertIn(".bl-list { line-height: 1.65; margin-bottom: 0.35em; }", out_css)
+            self.assertIn(".bl-list { line-height: 1.6; margin-bottom: 0.35em; }", out_css)
             self.assertIn('em, i { font-style: normal; font-family: "Kaiti SC", "STKaiti", "KaiTi", "FangSong", serif; }', out_css)
             # Non-body selectors must not be targeted in the body override block.
             injected_block = out_css.split(CJK_TYPOGRAPHY_MARKER, 1)[1]
@@ -1860,7 +1860,7 @@ class TestCjkTypography(unittest.TestCase):
                 self.assertIn("OEBPS/Styles/cjk_typography.css", zf.namelist())
                 css_text = zf.read("OEBPS/Styles/cjk_typography.css").decode("utf-8")
                 self.assertIn(CJK_TYPOGRAPHY_MARKER, css_text)
-                self.assertIn("p { line-height: 1.65; text-indent: 2em;", css_text)
+                self.assertIn("p { line-height: 1.6; text-indent: 2em;", css_text)
                 self.assertIn("p > small:first-child { font-size: 1em;", css_text)
                 opf_text = zf.read("OEBPS/content.opf").decode("utf-8")
                 self.assertIn('id="cjk-typography-css"', opf_text)
