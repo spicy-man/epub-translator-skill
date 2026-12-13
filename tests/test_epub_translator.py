@@ -1610,6 +1610,137 @@ class TestReviewAndCrossFileConsistency(unittest.TestCase):
             report = lint_epub(src, out, "zh-CN", OutputMode.BILINGUAL)
             self.assertTrue(report.ok, f"Unexpected errors: {report.errors}")
 
+    def test_epub2_named_html_entities_parsed_by_inspect_review_and_lint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {
+                "META-INF/container.xml": (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                    '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'
+                ),
+                "OEBPS/content.opf": (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="id">'
+                    '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+                    '<dc:identifier id="id">urn:uuid:entities</dc:identifier>'
+                    '<dc:title>Entity Book</dc:title><dc:creator>Author</dc:creator>'
+                    '<dc:language>en</dc:language><dc:description>Desc.</dc:description></metadata>'
+                    '<manifest><item id="c1" href="Text/ch01.xhtml" media-type="application/xhtml+xml"/></manifest>'
+                    '<spine><itemref idref="c1"/></spine></package>'
+                ),
+                "OEBPS/Text/ch01.xhtml": (
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">'
+                    '<head><title>Ch1</title></head><body>'
+                    '<h1>Chapter&nbsp;1&mdash;Author&rsquo;s Note</h1>'
+                    '<p>Copyright&nbsp;&copy;&nbsp;2024&mdash;all rights reserved for modern systems.</p>'
+                    '</body></html>'
+                ),
+            }
+            src = _write_epub(root / "input" / "Entities.epub", files)
+            work = root / "_work" / "Entities_work"
+            inspect_epub(src, work)
+
+            t_ch1 = work / "_translated" / "OEBPS" / "Text" / "ch01.xhtml"
+            t_ch1.parent.mkdir(parents=True, exist_ok=True)
+            t_ch1.write_text(
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">'
+                '<head><title>Ch1</title></head><body>'
+                '<h1>第一章&mdash;作者说明</h1>'
+                '<p>版权所有&nbsp;&copy;&nbsp;2024&mdash;面向现代系统的全部权利保留。</p>'
+                '</body></html>',
+                encoding="utf-8",
+            )
+            info = inspect_epub(src, work)
+            self.assertTrue(info.spine[0].translated)
+            self.assertEqual(info.invalid_translated_files, [])
+
+            rev = review_translations(work, target_lang="zh-CN", mode=OutputMode.PURE)
+            self.assertEqual([i for i in rev.issues if i.severity == "error"], [])
+            self.assertEqual(rev.reviewed_files[0].headings[0].orig, "Chapter 1—Author’s Note")
+            self.assertEqual(rev.reviewed_files[0].headings[0].translated, "第一章—作者说明")
+
+            update_opf_metadata(
+                opf_src=work / "OEBPS" / "content.opf",
+                opf_dst=work / "_translated" / "OEBPS" / "content.opf",
+                target_lang="zh-CN",
+                mode=OutputMode.PURE,
+                translated_title="实体测试",
+                translated_description="测试描述。",
+            )
+            out = package_epub(work, src, "zh-CN", OutputMode.PURE, root / "output")
+            report = lint_epub(src, out, "zh-CN", OutputMode.PURE)
+            self.assertTrue(report.ok, f"Unexpected errors: {report.errors}")
+
+    def test_non_utf8_source_encoding_decoded_for_review_and_lint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "input" / "GbkBook.epub"
+            src.parent.mkdir(parents=True, exist_ok=True)
+            gbk_xhtml = (
+                '<?xml version="1.0" encoding="gbk"?>'
+                '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">'
+                '<head><title>第一章</title></head><body>'
+                '<h1>第一章：系统架构</h1>'
+                '<p>这是一个使用 GBK 编码保存的中文原书段落，用于测试非 UTF-8 源文件解码。</p>'
+                '</body></html>'
+            ).encode("gbk")
+            with zipfile.ZipFile(src, "w") as zf:
+                zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+                zf.writestr(
+                    "META-INF/container.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                    '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+                    compress_type=zipfile.ZIP_DEFLATED,
+                )
+                zf.writestr(
+                    "OEBPS/content.opf",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">'
+                    '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+                    '<dc:identifier id="id">urn:uuid:gbk-src</dc:identifier>'
+                    '<dc:title>GBK 原书</dc:title><dc:creator>作者</dc:creator>'
+                    '<dc:language>zh-CN</dc:language><dc:description>原书简介。</dc:description></metadata>'
+                    '<manifest><item id="c1" href="Text/ch01.xhtml" media-type="application/xhtml+xml"/></manifest>'
+                    '<spine><itemref idref="c1"/></spine></package>',
+                    compress_type=zipfile.ZIP_DEFLATED,
+                )
+                zf.writestr("OEBPS/Text/ch01.xhtml", gbk_xhtml, compress_type=zipfile.ZIP_DEFLATED)
+
+            work = root / "_work" / "GbkBook_work"
+            info = inspect_epub(src, work)
+            self.assertEqual(info.non_utf8_files, ["OEBPS/Text/ch01.xhtml"])
+
+            t_ch1 = work / "_translated" / "OEBPS" / "Text" / "ch01.xhtml"
+            t_ch1.parent.mkdir(parents=True, exist_ok=True)
+            t_ch1.write_text(
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">'
+                '<head><title>Chapter 1</title></head><body>'
+                '<h1>Chapter 1: System Architecture</h1>'
+                '<p>This is a translated English paragraph from a GBK-encoded Chinese source ePub.</p>'
+                '</body></html>',
+                encoding="utf-8",
+            )
+            rev = review_translations(work, target_lang="en", mode=OutputMode.PURE)
+            self.assertEqual(rev.reviewed_files[0].headings[0].orig, "第一章：系统架构")
+            self.assertEqual([i for i in rev.issues if i.severity == "error"], [])
+
+            update_opf_metadata(
+                opf_src=work / "OEBPS" / "content.opf",
+                opf_dst=work / "_translated" / "OEBPS" / "content.opf",
+                target_lang="en",
+                mode=OutputMode.PURE,
+                translated_title="GBK Source Book",
+                translated_description="Source description.",
+            )
+            out = package_epub(work, src, "en", OutputMode.PURE, root / "output")
+            report = lint_epub(src, out, "en", OutputMode.PURE)
+            self.assertTrue(report.ok, f"Unexpected errors: {report.errors}")
+
 
 if __name__ == "__main__":
     unittest.main()
