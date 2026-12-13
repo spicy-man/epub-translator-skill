@@ -48,6 +48,25 @@ def _extract_attrs(root: ET.Element, attr_name: str) -> List[str]:
     return vals
 
 
+def _extract_linked_stylesheets(xhtml_path: Path, xhtml_rel: str) -> List[str]:
+    try:
+        root = ET.fromstring(xhtml_path.read_text(encoding="utf-8", errors="replace"))
+    except ET.ParseError:
+        return []
+    base_dir = posixpath.dirname(xhtml_rel)
+    linked: List[str] = []
+    for elem in root.iter():
+        if _local(elem.tag).lower() != "link":
+            continue
+        rel_tokens = {tok.lower() for tok in elem.attrib.get("rel", "").split()}
+        href = (elem.attrib.get("href") or "").strip()
+        if "stylesheet" in rel_tokens and href and not href.startswith(("http://", "https://")):
+            clean_href = href.split("#", 1)[0]
+            resolved = posixpath.normpath(posixpath.join(base_dir, clean_href)) if base_dir else posixpath.normpath(clean_href)
+            linked.append(resolved)
+    return linked
+
+
 def lint_xhtml_pair(
     orig_path: Path,
     trans_path: Path,
@@ -606,12 +625,15 @@ def lint_epub(
                     css_files.append(rel)
 
         # Bilingual CSS check
+        css_has_translated: Dict[str, bool] = {}
         if mode == OutputMode.BILINGUAL:
-            has_translated_css = any(
-                (out_dir / c).is_file() and ".translated" in (out_dir / c).read_text(encoding="utf-8", errors="replace")
-                for c in css_files
-            )
-            if not has_translated_css:
+            for c in css_files:
+                css_path = out_dir / c
+                css_has_translated[c] = (
+                    css_path.is_file()
+                    and ".translated" in css_path.read_text(encoding="utf-8", errors="replace")
+                )
+            if not any(css_has_translated.values()):
                 errors.append(
                     LintIssue("error", "BILINGUAL_CSS_MISSING", output_epub.name, "Bilingual mode requires .translated CSS rule.")
                 )
@@ -651,6 +673,17 @@ def lint_epub(
             if rel == toc_xhtml:
                 continue
             if (orig_dir / rel).is_file() and (out_dir / rel).is_file():
+                if mode == OutputMode.BILINGUAL and role != SpineRole.TOC and any(css_has_translated.values()):
+                    linked_css = _extract_linked_stylesheets(out_dir / rel, rel)
+                    if linked_css and not any(css_has_translated.get(c, False) for c in linked_css):
+                        errors.append(
+                            LintIssue(
+                                "error",
+                                "BILINGUAL_CSS_MISSING",
+                                rel,
+                                f"Linked stylesheet(s) {linked_css} do not define a .translated CSS rule.",
+                            )
+                        )
                 e, w = lint_xhtml_pair(
                     orig_dir / rel,
                     out_dir / rel,

@@ -11,7 +11,7 @@ import zipfile
 from pathlib import Path
 from typing import List, Optional
 
-from .epub_io import DC_NS, OPF_NS, locate_opf
+from .epub_io import DC_NS, OPF_NS, locate_opf, rewrite_scoped_layout_css
 from .naming import build_output_path, normalize_language
 from .types import EpubError, LanguageSpec, OutputMode
 
@@ -135,18 +135,7 @@ def optimize_reader_layout(staging_dir: Path, lang_spec: LanguageSpec) -> List[s
                 modified.append(rel)
         elif media_type == "text/css":
             css = path.read_text(encoding="utf-8")
-            updated = re.sub(
-                r"(margin\s*:\s*)0(?:px|em|rem|pt)?(\s*;)",
-                r"\g<1>6pt 0 0\2",
-                css,
-                flags=re.IGNORECASE,
-            )
-            updated = re.sub(
-                r"(font-size\s*:\s*)0?\.[0-8]\d*\s*rem(\s*;)",
-                r"\g<1>1em\2",
-                updated,
-                flags=re.IGNORECASE,
-            )
+            updated = rewrite_scoped_layout_css(css)
             if lang_spec.short_code == "zh" and "text-indent" not in updated:
                 updated += "\np { text-indent: 2em; }\n"
             if updated != css:
@@ -180,10 +169,12 @@ def _inject_bilingual_css(staging_dir: Path, opf_rel: str, content_dir: str) -> 
                 xhtml_items.append(staging_dir / rel)
 
     if css_items:
-        target_css = css_items[0]
-        existing = target_css.read_text(encoding="utf-8", errors="replace")
-        if ".translated" not in existing:
-            target_css.write_text(existing + BILINGUAL_CSS_RULE, encoding="utf-8")
+        for target_css in css_items:
+            if not target_css.is_file():
+                continue
+            existing = target_css.read_text(encoding="utf-8", errors="replace")
+            if ".translated" not in existing:
+                target_css.write_text(existing + BILINGUAL_CSS_RULE, encoding="utf-8")
         return
 
     # No CSS existed: create Styles/bilingual.css, register in manifest, and link in XHTML heads.
@@ -247,16 +238,13 @@ def package_epub(
 
     # Copy only ePub content entries from work_root (never _translated, _staging, .py/.md/.log/.txt).
     top_entries = ["mimetype", "META-INF"]
-    if content_dir:
-        top_entries.append(content_dir.split("/", 1)[0])
-    else:
-        for child in work_root.iterdir():
-            if child.name.startswith(_FORBIDDEN_DIR_PREFIXES):
-                continue
-            if child.is_file() and child.suffix.lower() in _FORBIDDEN_EXTENSIONS:
-                continue
-            if child.name not in top_entries:
-                top_entries.append(child.name)
+    for child in work_root.iterdir():
+        if child.name.startswith(_FORBIDDEN_DIR_PREFIXES):
+            continue
+        if child.is_file() and child.suffix.lower() in _FORBIDDEN_EXTENSIONS:
+            continue
+        if child.name not in top_entries:
+            top_entries.append(child.name)
 
     for entry in top_entries:
         src = work_root / entry

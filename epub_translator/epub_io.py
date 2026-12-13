@@ -33,14 +33,59 @@ _DIV_PARA_RE = re.compile(
     r'<div\b[^>]*class=["\'][^"\']*\b(?:item|calibre\d*|para|paragraph)\b[^"\']*["\'][^>]*>',
     re.IGNORECASE,
 )
-_CSS_MARGIN_ZERO_RE = re.compile(
-    r"(?:^|[},])\s*(?:p|div\.(?:item|calibre\d*))\s*\{[^}]*margin\s*:\s*0(?:px|em|rem|pt)?\s*;",
-    re.IGNORECASE | re.MULTILINE,
-)
-_CSS_SMALL_FONT_RE = re.compile(
-    r"font-size\s*:\s*(0?\.[0-8]\d*)\s*rem\b",
+_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_CSS_RULE_BLOCK_RE = re.compile(r"([^{}@]+?)\{([^{}]*)\}", re.DOTALL)
+_CSS_PARA_SELECTOR_RE = re.compile(
+    r"^(?:p|div\.(?:item|calibre\d*|para|paragraph))(?:\.(?:item|calibre\d*|para|paragraph))?$",
     re.IGNORECASE,
 )
+_CSS_BASE_FONT_SELECTOR_RE = re.compile(
+    r"^(?:html|body|p|div\.(?:item|calibre\d*|para|paragraph))(?:\.(?:item|calibre\d*|para|paragraph))?$",
+    re.IGNORECASE,
+)
+_CSS_MARGIN_ZERO_DECL_RE = re.compile(
+    r"(margin\s*:\s*)0(?:px|em|rem|pt)?(\s*;)",
+    re.IGNORECASE,
+)
+_CSS_SMALL_FONT_DECL_RE = re.compile(
+    r"(font-size\s*:\s*)0?\.[0-8]\d*\s*rem(\s*;)",
+    re.IGNORECASE,
+)
+
+
+def _selector_group_matches(raw_selector: str, pattern: re.Pattern[str]) -> bool:
+    cleaned = _CSS_COMMENT_RE.sub("", raw_selector).strip()
+    if not cleaned:
+        return False
+    parts = [part.strip() for part in cleaned.split(",") if part.strip()]
+    return bool(parts) and all(pattern.match(part) for part in parts)
+
+
+def has_css_margin_zero(css_text: str) -> bool:
+    for match in _CSS_RULE_BLOCK_RE.finditer(css_text):
+        if _selector_group_matches(match.group(1), _CSS_PARA_SELECTOR_RE) and _CSS_MARGIN_ZERO_DECL_RE.search(match.group(2)):
+            return True
+    return False
+
+
+def has_css_small_font(css_text: str) -> bool:
+    for match in _CSS_RULE_BLOCK_RE.finditer(css_text):
+        if _selector_group_matches(match.group(1), _CSS_BASE_FONT_SELECTOR_RE) and _CSS_SMALL_FONT_DECL_RE.search(match.group(2)):
+            return True
+    return False
+
+
+def rewrite_scoped_layout_css(css_text: str) -> str:
+    def _replace_block(match: re.Match[str]) -> str:
+        selector, body = match.group(1), match.group(2)
+        updated_body = body
+        if _selector_group_matches(selector, _CSS_PARA_SELECTOR_RE):
+            updated_body = _CSS_MARGIN_ZERO_DECL_RE.sub(r"\g<1>6pt 0 0\2", updated_body)
+        if _selector_group_matches(selector, _CSS_BASE_FONT_SELECTOR_RE):
+            updated_body = _CSS_SMALL_FONT_DECL_RE.sub(r"\g<1>1em\2", updated_body)
+        return f"{selector}{{{updated_body}}}"
+
+    return _CSS_RULE_BLOCK_RE.sub(_replace_block, css_text)
 
 _TOC_STEM_RE = re.compile(
     r"^(?:toc|cont|contents|table[-_]?of[-_]?contents|bundle[-_]?content|nav)\d*$",
@@ -346,7 +391,7 @@ def inspect_epub(source_path: Path, work_dir: Path) -> EpubInspection:
         if not css_abs.is_file():
             continue
         css_text = css_abs.read_text(encoding="utf-8", errors="replace")
-        if _CSS_MARGIN_ZERO_RE.search(css_text):
+        if has_css_margin_zero(css_text):
             layout_issues.append(
                 LayoutIssue(
                     code="CSS_MARGIN_ZERO",
@@ -354,7 +399,7 @@ def inspect_epub(source_path: Path, work_dir: Path) -> EpubInspection:
                     detail="CSS hardcodes margin: 0 on body paragraph selector.",
                 )
             )
-        if _CSS_SMALL_FONT_RE.search(css_text):
+        if has_css_small_font(css_text):
             layout_issues.append(
                 LayoutIssue(
                     code="CSS_SMALL_FONT_SIZE",

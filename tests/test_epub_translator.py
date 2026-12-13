@@ -633,6 +633,159 @@ class TestTransformsAndLinter(unittest.TestCase):
                 self.assertIn('<div class="item"><div class="inner">保留外层嵌套结构</div></div>', out_ch1)
                 self.assertIn('<p class="calibre1">普通叶子段落</p>', out_ch1)
 
+    def test_package_preserves_sibling_top_level_asset_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = create_sample_epub(root / "input" / "SiblingAssets.epub")
+            with zipfile.ZipFile(src, "a") as zf:
+                zf.writestr("images/cover.png", b"PNGDATA", compress_type=zipfile.ZIP_DEFLATED)
+                zf.writestr("fonts/body.ttf", b"TTFDATA", compress_type=zipfile.ZIP_DEFLATED)
+
+            work = root / "_work" / "SiblingAssets_translation_work"
+            inspect_epub(src, work)
+            self._populate_translated_pure(work)
+            (work / "_scratch").mkdir(exist_ok=True)
+            (work / "_scratch" / "tmp.txt").write_text("ignore", encoding="utf-8")
+            (work / "notes.md").write_text("ignore", encoding="utf-8")
+
+            update_opf_metadata(
+                opf_src=work / "OEBPS" / "content.opf",
+                opf_dst=work / "_translated" / "OEBPS" / "content.opf",
+                target_lang="zh-CN",
+                mode=OutputMode.PURE,
+                translated_title="同级资源测试",
+                translated_description="测试描述。",
+            )
+            out = package_epub(work, src, "zh-CN", OutputMode.PURE, root / "output")
+            with zipfile.ZipFile(out, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("images/cover.png", names)
+                self.assertIn("fonts/body.ttf", names)
+                self.assertNotIn("notes.md", names)
+                self.assertFalse(any(n.startswith("_scratch/") for n in names))
+
+    def test_bilingual_multi_css_injection_and_linter_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {
+                "META-INF/container.xml": (
+                    '<?xml version="1.0" encoding="UTF-8"?>\n'
+                    '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                    '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'
+                ),
+                "OEBPS/content.opf": (
+                    '<?xml version="1.0" encoding="UTF-8"?>\n'
+                    '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">'
+                    '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+                    '<dc:identifier id="id">urn:uuid:multi-css</dc:identifier>'
+                    '<dc:title>Multi CSS</dc:title><dc:creator>Author</dc:creator>'
+                    '<dc:language>en</dc:language><dc:description>Desc.</dc:description></metadata>'
+                    '<manifest>'
+                    '<item id="cover-css" href="Styles/cover.css" media-type="text/css"/>'
+                    '<item id="body-css" href="Styles/body.css" media-type="text/css"/>'
+                    '<item id="ch01" href="Text/ch01.xhtml" media-type="application/xhtml+xml"/>'
+                    '</manifest><spine><itemref idref="ch01"/></spine></package>'
+                ),
+                "OEBPS/Styles/cover.css": ".cover { text-align: center; }\n",
+                "OEBPS/Styles/body.css": "body { font-family: serif; }\n",
+                "OEBPS/Text/ch01.xhtml": (
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">'
+                    '<head><title>Ch1</title><link rel="stylesheet" type="text/css" href="../Styles/body.css"/></head>'
+                    '<body><h1>Chapter One</h1><p>This is a full body paragraph for testing multi stylesheet bilingual injection.</p></body></html>'
+                ),
+            }
+            src = _write_epub(root / "input" / "MultiCss.epub", files)
+            work = root / "_work" / "MultiCss_translation_work"
+            inspect_epub(src, work)
+            ch1_t = work / "_translated" / "OEBPS" / "Text" / "ch01.xhtml"
+            ch1_t.parent.mkdir(parents=True, exist_ok=True)
+            ch1_t.write_text(
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">'
+                '<head><title>Ch1</title><link rel="stylesheet" type="text/css" href="../Styles/body.css"/></head>'
+                '<body><h1>Chapter One</h1><h1 class="translated">第一章</h1>'
+                '<p>This is a full body paragraph for testing multi stylesheet bilingual injection.</p>'
+                '<p class="translated">这是用于测试多样式表双语注入的完整正文段落。</p></body></html>',
+                encoding="utf-8",
+            )
+            update_opf_metadata(
+                opf_src=work / "OEBPS" / "content.opf",
+                opf_dst=work / "_translated" / "OEBPS" / "content.opf",
+                target_lang="zh-CN",
+                mode=OutputMode.BILINGUAL,
+                translated_title="多样式表测试",
+                translated_description="测试描述。",
+            )
+            out = package_epub(work, src, "zh-CN", OutputMode.BILINGUAL, root / "output")
+            with zipfile.ZipFile(out, "r") as zf:
+                self.assertIn(".translated", zf.read("OEBPS/Styles/cover.css").decode("utf-8"))
+                self.assertIn(".translated", zf.read("OEBPS/Styles/body.css").decode("utf-8"))
+            report = lint_epub(src, out, "zh-CN", OutputMode.BILINGUAL)
+            self.assertTrue(report.ok, f"Unexpected errors: {report.errors}")
+
+            # If only cover.css has .translated and body.css does not, linter must catch it.
+            broken = root / "output" / "broken.epub"
+            with zipfile.ZipFile(out, "r") as zin:
+                broken_files = {
+                    n: zin.read(n).decode("utf-8")
+                    for n in zin.namelist()
+                    if n != "mimetype"
+                }
+            broken_files["OEBPS/Styles/body.css"] = "body { font-family: serif; }\n"
+            _write_epub(broken, broken_files)
+            bad_report = lint_epub(src, broken, "zh-CN", OutputMode.BILINGUAL)
+            self.assertFalse(bad_report.ok)
+            self.assertIn("BILINGUAL_CSS_MISSING", {e.code for e in bad_report.errors})
+
+    def test_layout_optimizer_scopes_css_rules_and_preserves_non_body_styles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            css_text = (
+                "body { margin: 0; font-size: 0.8rem; }\n"
+                "p, div.calibre1 { margin: 0; font-size: 0.85rem; }\n"
+                "sup, .footnote { font-size: 0.75rem; margin: 0; }\n"
+                "figure { margin: 0; }\n"
+                "p.caption { font-size: 0.8rem; margin: 0; }\n"
+            )
+            src = create_sample_epub(root / "input" / "ScopedCss.epub", with_layout_issues=True)
+            with zipfile.ZipFile(src, "r") as zin:
+                src_files = {n: zin.read(n).decode("utf-8") for n in zin.namelist() if n != "mimetype"}
+            src_files["OEBPS/Styles/main.css"] = css_text
+            _write_epub(src, src_files)
+
+            work = root / "_work" / "ScopedCss_translation_work"
+            inspect_epub(src, work)
+            update_opf_metadata(
+                opf_src=work / "OEBPS" / "content.opf",
+                opf_dst=work / "_translated" / "OEBPS" / "content.opf",
+                target_lang="zh-CN",
+                mode=OutputMode.PURE,
+                translated_title="样式作用域测试",
+                translated_description="测试描述。",
+            )
+            out = package_epub(work, src, "zh-CN", OutputMode.PURE, root / "output", optimize_layout=True)
+            with zipfile.ZipFile(out, "r") as zf:
+                out_css = zf.read("OEBPS/Styles/main.css").decode("utf-8")
+            self.assertIn("body { margin: 0; font-size: 1em; }", out_css)
+            self.assertIn("p, div.calibre1 { margin: 6pt 0 0; font-size: 1em; }", out_css)
+            self.assertIn("sup, .footnote { font-size: 0.75rem; margin: 0; }", out_css)
+            self.assertIn("figure { margin: 0; }", out_css)
+            self.assertIn("p.caption { font-size: 0.8rem; margin: 0; }", out_css)
+
+            # Inspect must not flag layout issues when only sup/figure use small font or margin: 0.
+            clean_src = create_sample_epub(root / "input" / "CleanScoped.epub", with_layout_issues=False)
+            with zipfile.ZipFile(clean_src, "r") as zin:
+                clean_files = {n: zin.read(n).decode("utf-8") for n in zin.namelist() if n != "mimetype"}
+            clean_files["OEBPS/Styles/main.css"] = (
+                "body { font-size: 1em; margin: 0; }\n"
+                "sup { font-size: 0.75rem; }\n"
+                "figure { margin: 0; }\n"
+            )
+            _write_epub(clean_src, clean_files)
+            clean_info = inspect_epub(clean_src, root / "_work" / "CleanScoped")
+            self.assertEqual(clean_info.layout_issues, [])
+
 
 class TestReviewAndCrossFileConsistency(unittest.TestCase):
     def _write_rich_translations(
