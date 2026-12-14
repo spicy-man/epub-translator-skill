@@ -44,6 +44,10 @@ _NON_BODY_LONG_TOKENS = (
     "figure",
     "list",
     "dropcap",
+    "note",
+    "cover",
+    "illcap",
+    "ornament",
 )
 _NON_BODY_PREFIX_RE = re.compile(
     r"^(?:cap|fig|ded|epi|bq|tit|tp|toc|nav|fn|bib|ix)[a-z0-9]*$",
@@ -75,7 +79,6 @@ class CssProfile:
     small_note_selectors: List[str] = field(default_factory=list)
     italic_heading_selectors: List[str] = field(default_factory=list)
     tight_list_selectors: List[str] = field(default_factory=list)
-    has_excluded_bare_p: bool = False
 
 
 def is_chinese_lang(lang_spec: LanguageSpec) -> bool:
@@ -110,7 +113,7 @@ def _parse_line_height_ratio(value: str) -> Optional[float]:
     if parsed is None:
         return None
     num, unit = parsed
-    if unit in ("", "em"):
+    if unit in ("", "em", "rem"):
         return num
     if unit == "%":
         return num / 100.0
@@ -324,26 +327,46 @@ def _append_unique(items: List[str], value: str) -> None:
         items.append(value)
 
 
+def _merge_declarations(bucket: Dict[str, str], decls: Dict[str, str]) -> None:
+    for prop, val in decls.items():
+        if prop == "margin":
+            parts = _strip_important(val).split()
+            if len(parts) == 1:
+                t = r = b = l = parts[0]
+            elif len(parts) == 2:
+                t = b = parts[0]
+                r = l = parts[1]
+            elif len(parts) == 3:
+                t, r, b, l = parts[0], parts[1], parts[2], parts[1]
+            elif len(parts) >= 4:
+                t, r, b, l = parts[0], parts[1], parts[2], parts[3]
+            else:
+                continue
+            bucket["margin-top"] = t
+            bucket["margin-right"] = r
+            bucket["margin-bottom"] = b
+            bucket["margin-left"] = l
+            bucket["margin"] = val
+        else:
+            bucket[prop] = val
+
+
 def analyze_css(css_text: str) -> CssProfile:
     merged: Dict[str, Dict[str, str]] = {}
     for rule in parse_css_rules(css_text):
         bucket = merged.setdefault(rule.selector, {})
-        bucket.update(rule.declarations)
+        _merge_declarations(bucket, rule.declarations)
 
     profile = CssProfile()
     raw_body_set = set()
 
     for selector, decls in merged.items():
         if _is_body_paragraph_rule(selector, decls):
-            out_sel = f"p{selector}" if selector.startswith(".") else selector
-            _append_unique(profile.body_paragraph_selectors, out_sel)
+            _append_unique(profile.body_paragraph_selectors, selector)
             raw_body_set.add(selector)
         elif _BARE_NOINDENT_CLASS_RE.match(selector):
-            p_sel = f"p{selector}"
-            _append_unique(profile.body_paragraph_selectors, p_sel)
+            _append_unique(profile.body_paragraph_selectors, selector)
             raw_body_set.add(selector)
-        elif selector.lower() == "p":
-            profile.has_excluded_bare_p = True
 
     for selector, decls in merged.items():
         sel_lower = selector.lower()
@@ -394,20 +417,38 @@ def build_cjk_typography_css(css_text: str, lang_spec: LanguageSpec) -> str:
         return ""
 
     profile = analyze_css(css_text)
-    body_sels = profile.body_paragraph_selectors
-    if not body_sels and not profile.has_excluded_bare_p:
-        body_sels = ["p"]
-    small_sels = [f"{sel} > small:first-child" for sel in body_sels]
+    has_classed_rules = any("." in rule.selector for rule in parse_css_rules(css_text))
+    classed_body_sels = [s for s in profile.body_paragraph_selectors if s.lower() != "p"]
+    classed_zero_margin_sels = [s for s in profile.zero_margin_body_selectors if s.lower() != "p"]
+    short_indent_sels = (
+        [s for s in profile.short_indent_body_selectors if s.lower() != "p"]
+        if has_classed_rules
+        else list(profile.short_indent_body_selectors)
+    )
+    tight_body_lh_sels = [
+        s
+        for s in profile.tight_line_height_selectors
+        if s.lower() not in ("html", "body") and not (has_classed_rules and s.lower() == "p")
+    ]
 
     lines = [
         f"\n{CJK_TYPOGRAPHY_MARKER}",
         "body { line-height: 1.6; -webkit-hyphens: none; hyphens: none; }",
     ]
-    if body_sels:
+    if short_indent_sels:
         lines.append(
-            f"{', '.join(body_sels)} {{ line-height: 1.6; text-indent: 2em; "
-            "margin-bottom: 0.6em; text-align: justify; orphans: 2; widows: 2; }"
+            f"{', '.join(short_indent_sels)} {{ text-indent: 2em; }}"
         )
+    if classed_zero_margin_sels:
+        lines.append(
+            f"{', '.join(classed_zero_margin_sels)} {{ margin-bottom: 0.6em; }}"
+        )
+    if tight_body_lh_sels:
+        lines.append(
+            f"{', '.join(tight_body_lh_sels)} {{ line-height: 1.6; }}"
+        )
+    if classed_body_sels:
+        small_sels = [f"{sel} > small:first-child" for sel in classed_body_sels]
         lines.append(
             f"{', '.join(small_sels)} {{ font-size: 1em; font-variant: normal; "
             "text-transform: none; }"

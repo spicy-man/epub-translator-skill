@@ -105,11 +105,11 @@ _CSS_BASE_FONT_SELECTOR_RE = re.compile(
     re.IGNORECASE,
 )
 _CSS_MARGIN_ZERO_DECL_RE = re.compile(
-    r"(margin\s*:\s*)0(?:px|em|rem|pt)?(\s*;)",
+    r"(margin\s*:\s*)0(?:px|em|rem|pt)?(\s*;|\s*$)",
     re.IGNORECASE,
 )
 _CSS_SMALL_FONT_DECL_RE = re.compile(
-    r"(font-size\s*:\s*)0?\.[0-8]\d*\s*rem(\s*;)",
+    r"(font-size\s*:\s*)0?\.[0-8]\d*\s*rem(\s*;|\s*$)",
     re.IGNORECASE,
 )
 
@@ -160,6 +160,13 @@ _INDEX_STEM_RE = re.compile(r"(?:^|[-_.])index[a-z0-9]*$", re.IGNORECASE)
 LARGE_BOOK_SPINE_THRESHOLD = 30
 LARGE_BOOK_BYTES_THRESHOLD = 1_500_000
 OVERSIZED_CHAPTER_BYTES = 200_000
+_BODY_EPUB_TYPES = {
+    "bodymatter",
+    "chapter",
+    "part",
+    "prologue",
+    "epilogue",
+}
 _BACKMATTER_EPUB_TYPES = {
     "notes",
     "endnotes",
@@ -239,10 +246,11 @@ def classify_spine_role(
                         break
 
     if xhtml_root is not None:
+        all_ops_types = set()
         for elem in xhtml_root.iter():
-            ops_types = set(elem.attrib.get(_OPS_TYPE_ATTR, "").lower().split())
-            if ops_types & _BACKMATTER_EPUB_TYPES:
-                return SpineRole.BACKMATTER
+            all_ops_types.update(elem.attrib.get(_OPS_TYPE_ATTR, "").lower().split())
+        if (all_ops_types & _BACKMATTER_EPUB_TYPES) and not (all_ops_types & _BODY_EPUB_TYPES):
+            return SpineRole.BACKMATTER
 
     return SpineRole.BODY
 
@@ -256,7 +264,7 @@ def _classify_size(size_bytes: int) -> str:
 
 
 def join_epub_path(content_dir: str, href: str) -> str:
-    clean_href = unquote(href.split("#", 1)[0])
+    clean_href = unquote(href.split("#", 1)[0].split("?", 1)[0]).lstrip("/")
     if not content_dir:
         return posixpath.normpath(clean_href)
     return posixpath.normpath(posixpath.join(content_dir, clean_href))

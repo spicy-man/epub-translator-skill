@@ -1814,12 +1814,10 @@ class TestCjkTypography(unittest.TestCase):
 
             self.assertIn(CJK_TYPOGRAPHY_MARKER, out_css)
             self.assertIn("body { line-height: 1.6; -webkit-hyphens: none; hyphens: none; }", out_css)
+            self.assertIn("p.TX { text-indent: 2em; }", out_css)
+            self.assertIn("p.TX, p.tni1 { margin-bottom: 0.6em; }", out_css)
             self.assertIn(
-                "p.TX, p.tni1, p.noindent { line-height: 1.6; text-indent: 2em; margin-bottom: 0.6em; text-align: justify; orphans: 2; widows: 2; }",
-                out_css,
-            )
-            self.assertIn(
-                "p.TX > small:first-child, p.tni1 > small:first-child, p.noindent > small:first-child { font-size: 1em; font-variant: normal; text-transform: none; }",
+                "p.TX > small:first-child, p.tni1 > small:first-child, .noindent > small:first-child { font-size: 1em; font-variant: normal; text-transform: none; }",
                 out_css,
             )
             self.assertIn("p.FN, li.BIB { font-size: 0.88em; line-height: 1.55; }", out_css)
@@ -1827,6 +1825,7 @@ class TestCjkTypography(unittest.TestCase):
             self.assertIn(".bl-list { line-height: 1.6; margin-bottom: 0.35em; }", out_css)
             self.assertIn('em, i { font-style: normal; font-family: "Kaiti SC", "STKaiti", "KaiTi", "FangSong", serif; }', out_css)
             injected_block = out_css.split(CJK_TYPOGRAPHY_MARKER, 1)[1]
+            self.assertNotIn("text-align: justify", injected_block)
             for excluded in ("p.CAP", "p.TPAU", "p.DED", "sup"):
                 self.assertNotIn(excluded, injected_block)
 
@@ -1858,8 +1857,9 @@ class TestCjkTypography(unittest.TestCase):
                 self.assertIn("OEBPS/Styles/cjk_typography.css", zf.namelist())
                 css_text = zf.read("OEBPS/Styles/cjk_typography.css").decode("utf-8")
                 self.assertIn(CJK_TYPOGRAPHY_MARKER, css_text)
-                self.assertIn("p { line-height: 1.6; text-indent: 2em;", css_text)
-                self.assertIn("p > small:first-child { font-size: 1em;", css_text)
+                self.assertIn("body { line-height: 1.6; -webkit-hyphens: none; hyphens: none; }", css_text)
+                self.assertNotIn("p { ", css_text)
+                self.assertNotIn("text-indent: 2em", css_text)
                 opf_text = zf.read("OEBPS/content.opf").decode("utf-8")
                 self.assertIn('id="cjk-typography-css"', opf_text)
                 self.assertIn('href="Styles/cjk_typography.css"', opf_text)
@@ -1976,15 +1976,39 @@ class TestCjkTypography(unittest.TestCase):
 
             self.assertIn(CJK_TYPOGRAPHY_MARKER, out_book_css)
             injected = out_book_css.split(CJK_TYPOGRAPHY_MARKER, 1)[1]
-            self.assertIn(
-                "p.para-p, p.para-pf, p.para-sp { line-height: 1.6; text-indent: 2em; margin-bottom: 0.6em; text-align: justify; orphans: 2; widows: 2; }",
-                injected,
-            )
+            self.assertIn(".para-p { text-indent: 2em; }", injected)
+            self.assertIn(".para-p, .para-pf, .para-sp { margin-bottom: 0.6em; }", injected)
+            self.assertNotIn(".para-pf { text-indent: 2em; }", injected)
             self.assertIn(".footnote-body { font-size: 0.88em; line-height: 1.55; }", injected)
             self.assertNotIn(".footnote_ref", injected)
             self.assertNotIn(".fn-marker", injected)
             self.assertNotIn(".caption-text", injected)
             self.assertNotIn("dropcaps2line", injected)
+
+    def test_package_pure_zh_does_not_inject_bare_p_indent_breaking_centered_titles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            css = (
+                "body { font-family: serif; }\n"
+                "p { margin: 0; }\n"
+                ".para-ct { text-align: center; font-size: 1.5em; }\n"
+                ".para-pt { text-align: center; font-size: 1.8em; }\n"
+                ".para-illcap { text-align: center; font-size: 0.85em; }\n"
+                ".para-p { font-size: 1em; text-align: justify; text-indent: 5.9%; margin-bottom: 0; }\n"
+            )
+            src = self._make_publisher_epub(root / "input" / "CenteredTitles.epub", css)
+            work = root / "_work" / "CenteredTitles_work"
+            inspect_epub(src, work)
+            out = package_epub(work, src, "zh-CN", OutputMode.PURE, root / "output")
+            with zipfile.ZipFile(out, "r") as zf:
+                out_css = zf.read("OEBPS/Styles/main.css").decode("utf-8")
+            injected = out_css.split(CJK_TYPOGRAPHY_MARKER, 1)[1]
+            self.assertIn(".para-p { text-indent: 2em; }", injected)
+            self.assertNotIn("\np { ", injected)
+            self.assertNotIn("text-align: justify", injected)
+            self.assertNotIn(".para-ct", injected)
+            self.assertNotIn(".para-pt", injected)
+            self.assertNotIn(".para-illcap", injected)
 
     def test_inspect_extracts_opening_sample_from_first_body_chapter(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2108,7 +2132,167 @@ class TestCjkTypography(unittest.TestCase):
             self.assertIn('id="page1"', pure_ch1)
             self.assertIn("测试书名（中译版）", pure_opf)
             self.assertNotIn("-zh-bilingual", pure_opf)
-            self.assertIn("margin-bottom: 0.6em", pure_css)
+            self.assertIn("body { line-height: 1.6;", pure_css)
+            self.assertIn(CJK_TYPOGRAPHY_MARKER, pure_css)
+
+    def test_optimize_layout_preserves_block_wrapper_divs_and_skips_bare_p_indent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = create_sample_epub(root / "input" / "WrapperDiv.epub", with_layout_issues=False)
+            with zipfile.ZipFile(src, "r") as zin:
+                files = {n: zin.read(n).decode("utf-8") for n in zin.namelist() if n != "mimetype"}
+            files["OEBPS/Styles/main.css"] = "p { margin: 0 }\n.para-ct { text-align: center; }\n"
+            files["OEBPS/Text/ch01.xhtml"] = (
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                '<html xmlns="http://www.w3.org/1999/xhtml" lang="zh-CN"><body>\n'
+                '<div class="calibre1"><h1>章标题</h1><p>正文段落</p></div>\n'
+                '<div class="calibre1">独立段落文本</div>\n'
+                "</body></html>\n"
+            )
+            src = _write_epub(root / "input" / "WrapperDiv.epub", files)
+            work = root / "_work" / "WrapperDiv_work"
+            inspect_epub(src, work)
+            out = package_epub(
+                work, src, "zh-CN", OutputMode.BILINGUAL, root / "output", optimize_layout=True
+            )
+            with zipfile.ZipFile(out, "r") as zf:
+                ch1 = zf.read("OEBPS/Text/ch01.xhtml").decode("utf-8")
+                css = zf.read("OEBPS/Styles/main.css").decode("utf-8")
+            self.assertIn('<div class="calibre1"><h1>章标题</h1><p>正文段落</p></div>', ch1)
+            self.assertIn('<p class="calibre1">独立段落文本</p>', ch1)
+            self.assertIn("margin: 6pt 0 0", css)
+            self.assertNotIn("text-indent: 2em", css)
+
+    def test_derive_pure_strips_nested_translated_classes_in_paired_containers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = create_sample_epub(root / "input" / "NestedTrans.epub", with_layout_issues=False)
+            work = root / "_work" / "NestedTrans_work"
+            inspect_epub(src, work)
+            trans_ch1 = work / "_translated" / "OEBPS" / "Text" / "ch01.xhtml"
+            trans_ch1.parent.mkdir(parents=True, exist_ok=True)
+            trans_ch1.write_text(
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                '<html xmlns="http://www.w3.org/1999/xhtml" lang="zh-CN" xml:lang="zh-CN">'
+                '<head><title>一</title><link rel="stylesheet" type="text/css" href="../Styles/main.css"/></head>'
+                '<body><h1>第一章</h1>'
+                '<blockquote><p>Original quote text here.</p></blockquote>'
+                '<blockquote class="translated"><p class="translated">这是嵌套引用译文段落内容。</p></blockquote>'
+                "</body></html>\n",
+                encoding="utf-8",
+            )
+            update_opf_metadata(
+                opf_src=work / "OEBPS" / "content.opf",
+                opf_dst=work / "_translated" / "OEBPS" / "content.opf",
+                target_lang="zh-CN",
+                mode=OutputMode.BILINGUAL,
+                translated_title="嵌套测试",
+                translated_description="测试描述。",
+            )
+            out = package_epub(
+                work,
+                src,
+                "zh-CN",
+                OutputMode.PURE,
+                root / "output",
+                derive_from_bilingual=True,
+            )
+            with zipfile.ZipFile(out, "r") as zf:
+                pure_ch1 = zf.read("OEBPS/Text/ch01.xhtml").decode("utf-8")
+            self.assertIn("这是嵌套引用译文段落内容。", pure_ch1)
+            self.assertNotIn("Original quote text here.", pure_ch1)
+            self.assertNotIn('class="translated"', pure_ch1)
+
+    def test_zh_tw_cjk_linting_short_cjk_backmatter_and_tech_term_toc(self) -> None:
+        from epub_translator.linter import _is_bilingual_concat, lint_xhtml_pair
+        from epub_translator.naming import normalize_language
+        from epub_translator.review import analyze_cross_file_consistency
+        from epub_translator.types import SpineRole
+
+        zh_tw = normalize_language("zh-TW")
+        self.assertTrue(_is_bilingual_concat("System Architecture", "System Architecture 系統架構圖", zh_tw))
+        self.assertFalse(_is_bilingual_concat("Kubernetes", "Kubernetes 實戰", zh_tw))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            orig = root / "dedication.xhtml"
+            trans = root / "dedication_zh.xhtml"
+            orig.write_text(
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                '<html xmlns="http://www.w3.org/1999/xhtml" lang="en"><body>'
+                '<h1>Chapter One</h1>'
+                '<p>To my beloved parents, John and Mary.</p>'
+                "</body></html>\n",
+                encoding="utf-8",
+            )
+            trans.write_text(
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                '<html xmlns="http://www.w3.org/1999/xhtml" lang="zh-Hant" xml:lang="zh-Hant"><body>'
+                '<h1>Chapter One</h1>'
+                '<p>To my beloved parents, John and Mary.</p>'
+                '<p class="translated">獻給摯愛的父母。</p>'
+                "</body></html>\n",
+                encoding="utf-8",
+            )
+            errs, _ = lint_xhtml_pair(orig, trans, "dedication.xhtml", zh_tw, OutputMode.BILINGUAL)
+            self.assertEqual([e.code for e in errs], [])
+
+            bib_trans = root / "bib_zh.xhtml"
+            bib_trans.write_text(
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                '<html xmlns="http://www.w3.org/1999/xhtml" lang="zh-TW"><body>'
+                '<h1>參考文獻</h1>'
+                '<p>Smith, John. An Extensive Academic Study of Modern Distributed Systems in Practice. Oxford Press, 2020.</p>'
+                "</body></html>\n",
+                encoding="utf-8",
+            )
+            bib_errs, bib_warns = lint_xhtml_pair(
+                orig, bib_trans, "bib.xhtml", zh_tw, OutputMode.PURE, is_backmatter=True
+            )
+            self.assertEqual(bib_errs, [])
+            self.assertIn("PARTIAL_UNTRANSLATED_PARAGRAPHS", [w.code for w in bib_warns])
+
+            orig_dir = root / "o"
+            trans_dir = root / "t"
+            orig_dir.mkdir()
+            trans_dir.mkdir()
+            (orig_dir / "ch01.xhtml").write_text(orig.read_text(encoding="utf-8"), encoding="utf-8")
+            (trans_dir / "ch01.xhtml").write_text(trans.read_text(encoding="utf-8"), encoding="utf-8")
+            cross_issues, _, _ = analyze_cross_file_consistency(
+                orig_dir=orig_dir,
+                trans_dir=trans_dir,
+                spine_roles=[("ch01.xhtml", SpineRole.BODY)],
+                toc_ncx=None,
+                toc_xhtml=None,
+                check_untranslated_headings=True,
+                bilingual=False,
+                target_lang=zh_tw.short_code,
+            )
+            self.assertIn("UNTRANSLATED_HEADING", [i.code for i in cross_issues])
+
+    def test_join_epub_path_and_chapter_with_footnotes_role_and_margin_cascade(self) -> None:
+        from epub_translator.epub_io import classify_spine_role, join_epub_path
+        from epub_translator.types import SpineRole
+        from epub_translator.typography import analyze_css
+
+        self.assertEqual(join_epub_path("OEBPS", "/Text/ch01.xhtml?v=1#top"), "OEBPS/Text/ch01.xhtml")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ch = Path(tmp) / "ch01.xhtml"
+            ch.write_text(
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">'
+                '<body epub:type="bodymatter"><section epub:type="chapter"><h1>Ch 1</h1></section>'
+                '<section epub:type="footnotes"><p>Note 1</p></section></body></html>\n',
+                encoding="utf-8",
+            )
+            role = classify_spine_role("Text/ch01.xhtml", ch, 0, 1, None, {})
+            self.assertEqual(role, SpineRole.BODY)
+
+        p1 = analyze_css("p.TX { margin-bottom: 1em; }\np.TX { margin: 0; }\n")
+        self.assertIn("p.TX", p1.zero_margin_body_selectors)
+        p2 = analyze_css("p.TX { margin-bottom: 0; }\np.TX { margin: 0.8em 0; }\n")
+        self.assertNotIn("p.TX", p2.zero_margin_body_selectors)
 
 
 if __name__ == "__main__":

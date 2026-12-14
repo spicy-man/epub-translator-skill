@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import os
 import posixpath
 import re
 import tempfile
@@ -35,6 +36,18 @@ _WS_COLLAPSE_RE = re.compile(r"\s+")
 _CJK_LANG_CODES = {"zh", "ja", "ko"}
 
 
+def _is_cjk_lang(lang_spec: LanguageSpec) -> bool:
+    return lang_spec.bcp47.split("-", 1)[0].lower() in _CJK_LANG_CODES
+
+
+def _matches_lang(actual: str, lang_spec: LanguageSpec) -> bool:
+    actual_l = actual.strip().lower()
+    expected = lang_spec.short_code.lower()
+    if expected == "zh-tw":
+        return actual_l.startswith(("zh-tw", "zh-hant"))
+    return actual_l.startswith(expected)
+
+
 def _norm_ws(text: str) -> str:
     return _WS_COLLAPSE_RE.sub(" ", text).strip()
 
@@ -49,8 +62,7 @@ def _check_html_lang(
     errors: List[LintIssue] = []
     html_lang = trans_root.attrib.get("lang", "")
     xml_lang = trans_root.attrib.get("{http://www.w3.org/XML/1998/namespace}lang", "")
-    expected_prefix = lang_spec.short_code.lower()
-    if html_lang and not html_lang.lower().startswith(expected_prefix):
+    if html_lang and not _matches_lang(html_lang, lang_spec):
         errors.append(
             LintIssue(
                 "error",
@@ -59,7 +71,7 @@ def _check_html_lang(
                 f"<html lang={html_lang!r}> does not match target language {lang_spec.bcp47!r}.",
             )
         )
-    if xml_lang and not xml_lang.lower().startswith(expected_prefix):
+    if xml_lang and not _matches_lang(xml_lang, lang_spec):
         errors.append(
             LintIssue(
                 "error",
@@ -82,8 +94,10 @@ def _is_bilingual_concat(
     t_norm = _norm_ws(trans_text)
     if len(o_norm) < 6 or o_norm == t_norm or o_norm not in t_norm:
         return False
-    if lang_spec.short_code in _CJK_LANG_CODES:
-        return bool(_CJK_RE.search(t_norm))
+    if _is_cjk_lang(lang_spec):
+        if not _CJK_RE.search(t_norm):
+            return False
+        return len(_LATIN_WORD_RE.findall(o_norm)) >= 2 or bool(_BILINGUAL_SEP_RE.search(t_norm))
     if _CJK_RE.search(o_norm) and _LATIN_WORD_RE.search(t_norm):
         return True
     remainder = t_norm.replace(o_norm, " ", 1).strip()
@@ -143,6 +157,7 @@ def lint_xhtml_pair(
     mode: Optional[OutputMode] = None,
     *,
     is_toc: bool = False,
+    is_backmatter: bool = False,
 ) -> Tuple[List[LintIssue], List[LintIssue]]:
     errors: List[LintIssue] = []
     warnings: List[LintIssue] = []
@@ -291,17 +306,27 @@ def lint_xhtml_pair(
 
         # 5. Completeness check for CJK and non-CJK target languages
         if lang_spec is not None and paragraphs:
-            if lang_spec.short_code in _CJK_LANG_CODES:
-                cjk_paras = sum(1 for p in paragraphs if _CJK_RE.search(p))
-                if cjk_paras == 0:
-                    errors.append(
-                        LintIssue(
-                            "error",
-                            "UNTRANSLATED_CHAPTER",
-                            rel_name,
-                            f"No {lang_spec.bcp47} text found in body paragraphs.",
+            if _is_cjk_lang(lang_spec):
+                body_has_cjk = bool(_CJK_RE.search(_collect_text(body)))
+                if not body_has_cjk:
+                    if is_backmatter:
+                        warnings.append(
+                            LintIssue(
+                                "warning",
+                                "UNTRANSLATED_CHAPTER",
+                                rel_name,
+                                f"No {lang_spec.bcp47} text found in backmatter paragraphs.",
+                            )
                         )
-                    )
+                    else:
+                        errors.append(
+                            LintIssue(
+                                "error",
+                                "UNTRANSLATED_CHAPTER",
+                                rel_name,
+                                f"No {lang_spec.bcp47} text found in body paragraphs.",
+                            )
+                        )
                 elif mode == OutputMode.PURE:
                     untranslated = [
                         p
@@ -309,14 +334,16 @@ def lint_xhtml_pair(
                         if not _CJK_RE.search(p) and len(_LATIN_WORD_RE.findall(p)) >= 8
                     ]
                     if untranslated:
-                        errors.append(
-                            LintIssue(
-                                "error",
-                                "PARTIAL_UNTRANSLATED_PARAGRAPHS",
-                                rel_name,
-                                f"{len(untranslated)} paragraph(s) still appear untranslated in pure mode.",
-                            )
+                        issue = LintIssue(
+                            "warning" if is_backmatter else "error",
+                            "PARTIAL_UNTRANSLATED_PARAGRAPHS",
+                            rel_name,
+                            f"{len(untranslated)} paragraph(s) still appear untranslated in pure mode.",
                         )
+                        if is_backmatter:
+                            warnings.append(issue)
+                        else:
+                            errors.append(issue)
             elif orig_root is not None:
                 orig_body = None
                 for elem in orig_root.iter():
@@ -442,7 +469,7 @@ def lint_opf(
                 f"<dc:language> must be a valid BCP-47 code, got {trans_langs!r}.",
             )
         )
-    elif not trans_langs[0].lower().startswith(lang_spec.short_code.lower()):
+    elif not _matches_lang(trans_langs[0], lang_spec):
         errors.append(
             LintIssue(
                 "error",
@@ -715,10 +742,15 @@ def lint_epub(
     with tempfile.TemporaryDirectory() as tmp:
         orig_dir = Path(tmp) / "orig"
         out_dir = Path(tmp) / "out"
-        with zipfile.ZipFile(source_epub, "r") as zf:
-            zf.extractall(orig_dir)
-        with zipfile.ZipFile(output_epub, "r") as zf:
-            zf.extractall(out_dir)
+        for epub_path, dest_dir in ((source_epub, orig_dir), (output_epub, out_dir)):
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest_resolved = dest_dir.resolve()
+            with zipfile.ZipFile(epub_path, "r") as zf:
+                for member in zf.infolist():
+                    target_path = (dest_dir / member.filename).resolve()
+                    if not (target_path == dest_resolved or str(target_path).startswith(str(dest_resolved) + os.sep)):
+                        raise ValueError(f"Unsafe zip member path: {member.filename}")
+                zf.extractall(dest_dir)
 
         orig_opf_rel, orig_cdir = locate_opf(orig_dir)
         out_opf_rel, out_cdir = locate_opf(out_dir)
@@ -815,6 +847,7 @@ def lint_epub(
                     lang_spec,
                     mode,
                     is_toc=(role == SpineRole.TOC),
+                    is_backmatter=(role == SpineRole.BACKMATTER),
                 )
                 errors.extend(e)
                 warnings.extend(w)

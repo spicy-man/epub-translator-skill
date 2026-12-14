@@ -87,12 +87,13 @@ python3 -m epub_translator plan book.epub --max-workers 3 --max-files 3 --max-by
 # 4. 提取标题上下文、斜体书名，并做单章与跨文件检查，大书可加 --files 指定本轮文件
 python3 -m epub_translator review book.epub --lang zh-CN --mode bilingual
 
-# 5. 更新 content.opf 元数据
+# 5. 更新 content.opf 元数据（原书含 <dc:description> 时需传 --description）
 python3 -m epub_translator update-opf \
   --work-dir _work/<book>_translation_work \
   --lang zh-CN \
   --mode bilingual \
-  --title "译文书名"
+  --title "译文书名" \
+  --description "译文简介"
 
 # 6. 同时打包双语版与纯译文版两本 ePub 并自动执行 lint
 python3 -m epub_translator package book.epub --lang zh-CN --mode both --optimize-layout

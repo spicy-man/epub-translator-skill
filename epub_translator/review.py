@@ -254,7 +254,10 @@ def _extract_block_pairs(
             continue
         if next_sib is not None and _has_translated_class(next_sib):
             trans_blocks_bi.append(next_sib)
-            consumed.add(id(next_sib))
+            for desc in elem.iter():
+                consumed.add(id(desc))
+            for desc in next_sib.iter():
+                consumed.add(id(desc))
         else:
             trans_blocks_bi.append(elem)
     return list(zip(orig_blocks, trans_blocks_bi))
@@ -339,7 +342,7 @@ def _collect_toc_links_from_xhtml(
         for elem in root.iter():
             if _local(elem.tag) == "nav":
                 etype = elem.attrib.get("{http://www.idpf.org/2007/ops}type", "")
-                if etype == "toc":
+                if "toc" in etype.lower().split():
                     scope_elems.append(elem)
     if not scope_elems:
         body = _find_body(root)
@@ -438,7 +441,7 @@ def analyze_cross_file_consistency(
             heading_index[rel_path] = pairs
 
             if check_untranslated_headings:
-                is_cjk_target = target_lang is None or target_lang.lower() in ("zh", "ja", "ko")
+                is_cjk_target = target_lang is None or target_lang.split("-", 1)[0].lower() in ("zh", "ja", "ko")
                 for o_h, t_h in pairs:
                     if normalize_title(o_h["text"]) != normalize_title(t_h["text"]):
                         continue
@@ -742,6 +745,7 @@ def review_translations(
                 lang_spec,
                 mode,
                 is_toc=(role == SpineRole.TOC),
+                is_backmatter=(role == SpineRole.BACKMATTER),
             )
             issues.extend(errs)
             issues.extend(warns)

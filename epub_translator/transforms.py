@@ -64,7 +64,7 @@ def update_opf_metadata(
     - <meta property="dcterms:modified">: updated to current UTC ISO-8601 Z timestamp if present.
     """
     lang_spec = normalize_language(target_lang)
-    xml_text = opf_src.read_text(encoding="utf-8")
+    xml_text = read_xml_text(opf_src)
 
     # Preserve namespace prefixes cleanly on serialization.
     _register_opf_namespaces()
@@ -126,7 +126,7 @@ def optimize_reader_layout(staging_dir: Path, lang_spec: LanguageSpec) -> List[s
     root = tree.getroot()
 
     div_open_re = re.compile(
-        r'<div(\b[^>]*class=["\'][^"\']*\b(?:item|calibre\d*|para|paragraph)\b[^"\']*["\'][^>]*)>((?:(?!</?div\b).)*?)</div>',
+        r'<div(\b[^>]*class=["\'][^"\']*\b(?:item|calibre\d*|para|paragraph)\b[^"\']*["\'][^>]*)>((?:(?!</?(?:div|p|h[1-6]|ul|ol|li|blockquote|pre|table|section|article|figure|hr)\b).)*?)</div>',
         re.IGNORECASE | re.DOTALL,
     )
 
@@ -141,16 +141,14 @@ def optimize_reader_layout(staging_dir: Path, lang_spec: LanguageSpec) -> List[s
             continue
 
         if media_type == "application/xhtml+xml":
-            text = path.read_text(encoding="utf-8")
+            text = read_xml_text(path)
             updated = div_open_re.sub(r"<p\1>\2</p>", text)
             if updated != text:
                 path.write_text(updated, encoding="utf-8")
                 modified.append(rel)
         elif media_type == "text/css":
-            css = path.read_text(encoding="utf-8")
+            css = path.read_text(encoding="utf-8", errors="replace")
             updated = rewrite_scoped_layout_css(css)
-            if lang_spec.short_code == "zh" and "text-indent" not in updated:
-                updated += "\np { text-indent: 2em; }\n"
             if updated != css:
                 path.write_text(updated, encoding="utf-8")
                 modified.append(rel)
@@ -170,7 +168,10 @@ def _inject_bilingual_css(staging_dir: Path, opf_rel: str, content_dir: str) -> 
 
     for elem in root.iter():
         local = elem.tag.split("}", 1)[-1]
-        if local == "manifest":
+        if local == "meta" and elem.attrib.get("property") == "rendition:layout":
+            if (elem.text or "").strip().lower() == "pre-paginated":
+                return
+        elif local == "manifest":
             manifest_elem = elem
         elif local == "item":
             href = elem.attrib.get("href", "")
@@ -215,7 +216,7 @@ def _inject_bilingual_css(staging_dir: Path, opf_rel: str, content_dir: str) -> 
             css_abs.relative_to(staging_dir).as_posix(),
             xhtml.parent.relative_to(staging_dir).as_posix(),
         )
-        text = xhtml.read_text(encoding="utf-8")
+        text = read_xml_text(xhtml)
         if rel_href not in text and "</head>" in text:
             link_tag = f'  <link rel="stylesheet" type="text/css" href="{rel_href}"/>\n</head>'
             xhtml.write_text(text.replace("</head>", link_tag, 1), encoding="utf-8")
@@ -239,7 +240,10 @@ def _inject_cjk_typography_css(
 
     for elem in root.iter():
         local = elem.tag.split("}", 1)[-1]
-        if local == "manifest":
+        if local == "meta" and elem.attrib.get("property") == "rendition:layout":
+            if (elem.text or "").strip().lower() == "pre-paginated":
+                return
+        elif local == "manifest":
             manifest_elem = elem
         elif local == "item":
             item_id = elem.attrib.get("id", "")
@@ -287,7 +291,7 @@ def _inject_cjk_typography_css(
             css_abs.relative_to(staging_dir).as_posix(),
             xhtml.parent.relative_to(staging_dir).as_posix(),
         )
-        text = xhtml.read_text(encoding="utf-8")
+        text = read_xml_text(xhtml)
         if rel_href not in text and "</head>" in text:
             link_tag = f'  <link rel="stylesheet" type="text/css" href="{rel_href}"/>\n</head>'
             xhtml.write_text(text.replace("</head>", link_tag, 1), encoding="utf-8")
@@ -353,6 +357,7 @@ def _derive_pure_children(parent: ET.Element) -> bool:
                         anchor.tail = leading_text
                     trans.insert(idx, anchor)
 
+            _derive_pure_children(trans)
             parent.remove(orig)
             changed = True
             i += 2
