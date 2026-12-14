@@ -1934,6 +1934,58 @@ class TestCjkTypography(unittest.TestCase):
             self.assertNotIn("text-indent: 2em", injected)
             self.assertNotIn("text-align: justify", injected)
 
+    def test_package_pure_zh_prh_dual_css_bare_classes_and_footnote_ref(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prh_base_css = (
+                "body { font-family: serif; line-height: 1.25; }\n"
+                "p { margin: 0; text-indent: 1em; }\n"
+            )
+            book_style_css = (
+                ".para-p { font-size: 1em; text-align: justify; text-indent: 5.9%; margin-bottom: 0; }\n"
+                ".para-pf { font-size: 1em; text-align: justify; text-indent: 0; margin-bottom: 0; }\n"
+                ".para-sp { font-size: 1em; text-align: justify; margin-top: 1em; margin-bottom: 0; }\n"
+                ".footnote_ref { font-size: 0.75em; line-height: 0; vertical-align: super; }\n"
+                ".fn-marker { font-size: 0.75em; }\n"
+                ".footnote-body { font-size: 0.78em; margin-bottom: 0.2em; }\n"
+                ".dropcaps2line::first-letter { float: left; font-size: 3em; line-height: 0.85; margin-right: 0.1em; }\n"
+                ".caption-text { font-size: 0.85em; text-align: center; margin-bottom: 0; }\n"
+            )
+            src = create_sample_epub(root / "input" / "PrhBook.epub", with_layout_issues=False)
+            with zipfile.ZipFile(src, "r") as zin:
+                files = {n: zin.read(n).decode("utf-8") for n in zin.namelist() if n != "mimetype"}
+            files["OEBPS/Styles/main.css"] = prh_base_css
+            files["OEBPS/Styles/book_style.css"] = book_style_css
+            files["OEBPS/content.opf"] = files["OEBPS/content.opf"].replace(
+                '<item id="css" href="Styles/main.css" media-type="text/css"/>',
+                '<item id="css" href="Styles/main.css" media-type="text/css"/>\n'
+                '    <item id="book-css" href="Styles/book_style.css" media-type="text/css"/>',
+            )
+            src = _write_epub(root / "input" / "PrhBook.epub", files)
+
+            work = root / "_work" / "PrhBook_work"
+            info = inspect_epub(src, work)
+            book_issues = {i.code: i.detail for i in info.layout_issues if i.file == "OEBPS/Styles/book_style.css"}
+            self.assertIn("CSS_MARGIN_ZERO", book_issues)
+            self.assertIn("CSS_SHORT_CJK_INDENT", book_issues)
+            self.assertIn(".para-p", book_issues["CSS_SHORT_CJK_INDENT"])
+
+            out = package_epub(work, src, "zh-CN", OutputMode.PURE, root / "output")
+            with zipfile.ZipFile(out, "r") as zf:
+                out_book_css = zf.read("OEBPS/Styles/book_style.css").decode("utf-8")
+
+            self.assertIn(CJK_TYPOGRAPHY_MARKER, out_book_css)
+            injected = out_book_css.split(CJK_TYPOGRAPHY_MARKER, 1)[1]
+            self.assertIn(
+                "p.para-p, p.para-pf, p.para-sp { line-height: 1.6; text-indent: 2em; margin-bottom: 0.6em; text-align: justify; orphans: 2; widows: 2; }",
+                injected,
+            )
+            self.assertIn(".footnote-body { font-size: 0.88em; line-height: 1.55; }", injected)
+            self.assertNotIn(".footnote_ref", injected)
+            self.assertNotIn(".fn-marker", injected)
+            self.assertNotIn(".caption-text", injected)
+            self.assertNotIn("dropcaps2line", injected)
+
     def test_inspect_extracts_opening_sample_from_first_body_chapter(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

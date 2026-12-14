@@ -14,7 +14,7 @@ _CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 _IMPORTANT_RE = re.compile(r"\s*!important\s*$", re.IGNORECASE)
 _NUMBER_UNIT_RE = re.compile(r"^\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*([a-z%]*)\s*$", re.IGNORECASE)
 
-_BARE_OR_CLASSED_P_RE = re.compile(r"^p(?:\.([A-Za-z0-9_-]+))?$", re.IGNORECASE)
+_BARE_OR_CLASSED_P_RE = re.compile(r"^(?:p(?:\.([A-Za-z0-9_-]+))?|\.([A-Za-z0-9_-]+))$", re.IGNORECASE)
 _BARE_NOINDENT_CLASS_RE = re.compile(r"^\.(noindent|no-indent|first|first-para|firstpara)$", re.IGNORECASE)
 _LIST_ITEM_SELECTOR_RE = re.compile(r"^(?:li(?:\.[A-Za-z0-9_-]+)*|\.[A-Za-z0-9_-]*list[A-Za-z0-9_-]*)$", re.IGNORECASE)
 _NOTE_SELECTOR_RE = re.compile(r"^(?:(?:p|li)?\.([A-Za-z0-9_-]+))$", re.IGNORECASE)
@@ -42,6 +42,8 @@ _NON_BODY_LONG_TOKENS = (
     "footer",
     "author",
     "figure",
+    "list",
+    "dropcap",
 )
 _NON_BODY_PREFIX_RE = re.compile(
     r"^(?:cap|fig|ded|epi|bq|tit|tp|toc|nav|fn|bib|ix)[a-z0-9]*$",
@@ -55,6 +57,7 @@ _NON_BODY_RAW_PREFIX_RE = re.compile(r"(?:^|[-_])(?:cr_|ch_)", re.IGNORECASE)
 
 _NOTE_LONG_TOKENS = ("footnote", "endnote", "biblio", "index", "note")
 _NOTE_PREFIX_RE = re.compile(r"^(?:fn|bib|ix)[a-z0-9]*$", re.IGNORECASE)
+_INLINE_NOTE_TOKENS = ("ref", "noteref", "marker", "num", "link", "sup")
 
 
 @dataclass(frozen=True)
@@ -178,6 +181,19 @@ def _is_note_class(class_name: str) -> bool:
     return False
 
 
+def _is_inline_note_rule(class_name: str, decls: Dict[str, str]) -> bool:
+    if _is_zero_length(decls.get("line-height")) or "vertical-align" in decls:
+        return True
+    display = _strip_important(decls.get("display", "")).lower()
+    if display in ("inline", "inline-block"):
+        return True
+    segments = [seg for seg in re.split(r"[-_]+", class_name.lower()) if seg]
+    for seg in segments:
+        if seg in _INLINE_NOTE_TOKENS or seg.endswith("ref"):
+            return True
+    return False
+
+
 def _parse_declarations(body: str) -> Dict[str, str]:
     decls: Dict[str, str] = {}
     for item in body.split(";"):
@@ -254,8 +270,19 @@ def _is_body_paragraph_rule(selector: str, decls: Dict[str, str]) -> bool:
     match = _BARE_OR_CLASSED_P_RE.match(selector)
     if not match:
         return False
-    class_name = match.group(1)
+    class_name = match.group(1) or match.group(2)
     if class_name and _is_non_body_class(class_name):
+        return False
+
+    float_val = _strip_important(decls.get("float", "")).lower()
+    if float_val in ("left", "right"):
+        return False
+
+    display_val = _strip_important(decls.get("display", "")).lower()
+    if display_val in ("inline", "inline-block", "none"):
+        return False
+
+    if "vertical-align" in decls or _is_zero_length(decls.get("line-height")):
         return False
 
     text_align = _strip_important(decls.get("text-align", "")).lower()
@@ -304,29 +331,30 @@ def analyze_css(css_text: str) -> CssProfile:
         bucket.update(rule.declarations)
 
     profile = CssProfile()
-    body_set = set()
+    raw_body_set = set()
 
     for selector, decls in merged.items():
         if _is_body_paragraph_rule(selector, decls):
-            _append_unique(profile.body_paragraph_selectors, selector)
-            body_set.add(selector)
+            out_sel = f"p{selector}" if selector.startswith(".") else selector
+            _append_unique(profile.body_paragraph_selectors, out_sel)
+            raw_body_set.add(selector)
         elif _BARE_NOINDENT_CLASS_RE.match(selector):
             p_sel = f"p{selector}"
             _append_unique(profile.body_paragraph_selectors, p_sel)
-            body_set.add(p_sel)
+            raw_body_set.add(selector)
         elif selector.lower() == "p":
             profile.has_excluded_bare_p = True
 
     for selector, decls in merged.items():
         sel_lower = selector.lower()
 
-        if sel_lower in ("html", "body") or selector in body_set:
+        if sel_lower in ("html", "body") or selector in raw_body_set:
             if "line-height" in decls:
                 lh = _parse_line_height_ratio(decls["line-height"])
                 if lh is not None and 0 < lh < 1.45:
                     _append_unique(profile.tight_line_height_selectors, selector)
 
-        if selector in body_set:
+        if selector in raw_body_set:
             _, _, bottom, _ = _effective_margins(decls)
             if _is_zero_length(bottom):
                 _append_unique(profile.zero_margin_body_selectors, selector)
@@ -339,7 +367,11 @@ def analyze_css(css_text: str) -> CssProfile:
         note_match = _NOTE_SELECTOR_RE.match(selector)
         if note_match and not sel_lower.startswith("sup"):
             class_name = note_match.group(1)
-            if _is_note_class(class_name) and "font-size" in decls:
+            if (
+                _is_note_class(class_name)
+                and not _is_inline_note_rule(class_name, decls)
+                and "font-size" in decls
+            ):
                 fs_em = _parse_em_equivalent(decls["font-size"])
                 if fs_em is not None and 0 < fs_em <= 0.82:
                     _append_unique(profile.small_note_selectors, selector)
