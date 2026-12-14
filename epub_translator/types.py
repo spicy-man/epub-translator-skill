@@ -89,6 +89,7 @@ class EpubInspection:
     large_book: LargeBookInfo = field(default_factory=lambda: LargeBookInfo(False, 0, 0))
     nav_items: List[SpineItem] = field(default_factory=list)
     invalid_translated_files: List[str] = field(default_factory=list)
+    opening_sample: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

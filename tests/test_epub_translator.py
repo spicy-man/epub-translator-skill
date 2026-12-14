@@ -1933,6 +1933,16 @@ class TestCjkTypography(unittest.TestCase):
             self.assertNotIn("text-indent: 2em", injected)
             self.assertNotIn("text-align: justify", injected)
 
+    def test_inspect_extracts_opening_sample_from_first_body_chapter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = create_rich_epub(root / "input" / "SampleBook.epub")
+            work = root / "_work" / "SampleBook_work"
+            inspection = inspect_epub(src, work)
+            self.assertGreaterEqual(len(inspection.opening_sample), 1)
+            self.assertLessEqual(len(inspection.opening_sample), 3)
+            self.assertTrue(all(len(p) >= 40 for p in inspection.opening_sample))
+
 
 if __name__ == "__main__":
     unittest.main()

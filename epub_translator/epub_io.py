@@ -39,6 +39,14 @@ _META_CHARSET_RE = re.compile(
 )
 _XML_BUILTIN_ENTITIES = {"amp", "lt", "gt", "quot", "apos"}
 _NAMED_ENTITY_RE = re.compile(r"&([A-Za-z][A-Za-z0-9]+);")
+_FRONTMATTER_STEM_RE = re.compile(
+    r"(?:^|[^a-z])(?:(?:back)?cover|title|halftitle|copyright|copy|dedication|ded|"
+    r"epigraph|epi|toc|cont|contents|nav|about|praise|alsoby|acknowledg[a-z]*|"
+    r"colophon|frontmatter|imprint|part|pt)(?:\d*$|[^a-z])",
+    re.IGNORECASE,
+)
+_OPENING_SAMPLE_MAX_PARAS = 3
+_OPENING_SAMPLE_MAX_CHARS = 1500
 
 
 def _replace_html_named_entities(text: str) -> str:
@@ -586,6 +594,8 @@ def inspect_epub(
         recommendations=recommendations,
     )
 
+    opening_sample = _extract_opening_sample(work_root, spine)
+
     return EpubInspection(
         source_path=str(source_path.resolve()),
         work_dir=str(work_root),
@@ -604,7 +614,54 @@ def inspect_epub(
         large_book=large_book,
         nav_items=nav_items,
         invalid_translated_files=invalid_translated_files,
+        opening_sample=opening_sample,
     )
+
+
+def _extract_opening_sample(work_root: Path, spine: List[SpineItem]) -> List[str]:
+    """Extract up to 3 prose paragraphs from the first substantive body chapter."""
+    fallback: List[str] = []
+    for item in spine:
+        if item.role != SpineRole.BODY:
+            continue
+        stem = Path(item.rel_path).stem
+        if _FRONTMATTER_STEM_RE.search(stem):
+            continue
+        abs_path = work_root / item.rel_path
+        if not abs_path.is_file():
+            continue
+        try:
+            root = parse_xml_file(abs_path)
+        except (ET.ParseError, OSError):
+            continue
+        paras: List[str] = []
+        for elem in root.iter():
+            if elem.tag.split("}", 1)[-1].lower() != "p":
+                continue
+            if "translated" in elem.attrib.get("class", "").split():
+                continue
+            text = " ".join("".join(elem.itertext()).split())
+            if len(text) >= 40:
+                paras.append(text)
+        long_paras = [p for p in paras if len(p) >= 80]
+        if len(long_paras) >= 2:
+            return _cap_sample(long_paras)
+        if not fallback and paras:
+            fallback = _cap_sample(paras)
+    return fallback
+
+
+def _cap_sample(paragraphs: List[str]) -> List[str]:
+    selected: List[str] = []
+    total = 0
+    for para in paragraphs:
+        if len(selected) >= _OPENING_SAMPLE_MAX_PARAS:
+            break
+        if selected and total + len(para) > _OPENING_SAMPLE_MAX_CHARS:
+            break
+        selected.append(para)
+        total += len(para)
+    return selected
 
 
 def _parse_metadata(root: ET.Element) -> EpubMetadata:
