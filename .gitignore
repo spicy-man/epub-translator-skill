@@ -1,6 +1,7 @@
 _work/
 output/
 input/
+dist/
 .eval/
 .DS_Store
 __pycache__/

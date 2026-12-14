@@ -62,18 +62,52 @@ def _cmd_package(args: argparse.Namespace) -> int:
     source_path = resolve_input_path(args.source, repo_root)
     work_dir = Path(args.work_dir).resolve() if args.work_dir else build_work_dir(source_path, repo_root)
     output_dir = Path(args.output_dir).resolve() if args.output_dir else (repo_root / "output").resolve()
+
+    if args.mode == "both":
+        if args.output:
+            raise EpubError("--output cannot be used with --mode both; use --output-dir instead.")
+        results = []
+        all_ok = True
+        for mode_enum, derive in ((OutputMode.BILINGUAL, False), (OutputMode.PURE, True)):
+            out_path = package_epub(
+                work_dir=work_dir,
+                source_path=source_path,
+                target_lang=args.lang,
+                mode=mode_enum,
+                output_dir=output_dir,
+                explicit_output=None,
+                optimize_layout=args.optimize_layout,
+                overwrite=True,
+                cjk_typography=not args.no_cjk_typography,
+                derive_from_bilingual=derive,
+            )
+            report = lint_epub(source_path, out_path, args.lang, mode_enum)
+            all_ok = all_ok and report.ok
+            results.append(
+                {
+                    "mode": mode_enum.value,
+                    "output_path": str(out_path),
+                    "size_bytes": out_path.stat().st_size,
+                    "lint": report.to_dict(),
+                }
+            )
+        print(json.dumps({"ok": all_ok, "outputs": results}, ensure_ascii=False, indent=2))
+        return 0 if all_ok else 2
+
+    mode_enum = OutputMode(args.mode)
     out_path = package_epub(
         work_dir=work_dir,
         source_path=source_path,
         target_lang=args.lang,
-        mode=OutputMode(args.mode),
+        mode=mode_enum,
         output_dir=output_dir,
         explicit_output=args.output,
         optimize_layout=args.optimize_layout,
         overwrite=True,
         cjk_typography=not args.no_cjk_typography,
+        derive_from_bilingual=args.from_bilingual,
     )
-    report = lint_epub(source_path, out_path, args.lang, OutputMode(args.mode))
+    report = lint_epub(source_path, out_path, args.lang, mode_enum)
     payload = {
         "output_path": str(out_path),
         "size_bytes": out_path.stat().st_size,
@@ -143,7 +177,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_pkg.add_argument("source", help="Path or filename in input/")
     p_pkg.add_argument("--work-dir", help="Optional custom work directory")
     p_pkg.add_argument("--lang", required=True)
-    p_pkg.add_argument("--mode", choices=["pure", "bilingual"], default="pure")
+    p_pkg.add_argument("--mode", choices=["both", "pure", "bilingual"], default="both")
+    p_pkg.add_argument(
+        "--from-bilingual",
+        action="store_true",
+        help="Derive pure output by stripping original blocks from bilingual _translated/ files",
+    )
     p_pkg.add_argument("--output-dir", help="Output directory (default: <repo-root>/output)")
     p_pkg.add_argument("--output", help="Explicit output .epub file path")
     p_pkg.add_argument("--optimize-layout", action="store_true", help="Normalize div paragraphs & CSS margin/font-size")

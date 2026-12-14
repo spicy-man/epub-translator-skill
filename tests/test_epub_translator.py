@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import tempfile
 import unittest
 from unittest import mock
@@ -1814,7 +1815,7 @@ class TestCjkTypography(unittest.TestCase):
             self.assertIn(CJK_TYPOGRAPHY_MARKER, out_css)
             self.assertIn("body { line-height: 1.6; -webkit-hyphens: none; hyphens: none; }", out_css)
             self.assertIn(
-                "p.TX, p.tni1, p.noindent { line-height: 1.6; text-indent: 2em; margin-bottom: 0.55em; text-align: justify; orphans: 2; widows: 2; }",
+                "p.TX, p.tni1, p.noindent { line-height: 1.6; text-indent: 2em; margin-bottom: 0.6em; text-align: justify; orphans: 2; widows: 2; }",
                 out_css,
             )
             self.assertIn(
@@ -1942,6 +1943,120 @@ class TestCjkTypography(unittest.TestCase):
             self.assertGreaterEqual(len(inspection.opening_sample), 1)
             self.assertLessEqual(len(inspection.opening_sample), 3)
             self.assertTrue(all(len(p) >= 40 for p in inspection.opening_sample))
+
+    def test_cli_package_mode_both_produces_clean_bilingual_and_pure_epubs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = create_sample_epub(root / "input" / "DualBook.epub", include_css=True)
+            work = root / "_work" / "DualBook_work"
+            inspect_epub(src, work)
+
+            ch1 = work / "_translated" / "OEBPS" / "Text" / "ch01.xhtml"
+            ch1.parent.mkdir(parents=True, exist_ok=True)
+            ch1.write_text(
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">\n'
+                '<head><title>第一章：可执行规则</title><link rel="stylesheet" type="text/css" href="../Styles/main.css"/></head>\n'
+                '<body>\n'
+                '  <h1 id="top">Chapter 1: Executable Rules</h1>\n'
+                '  <h1 class="translated">第一章：可执行规则</h1>\n'
+                '  <p id="p1" class="noindent"><a id="page1"/>This is a <em>very important</em> concept in <strong>Python</strong> programming for modern engineers.</p>\n'
+                '  <p class="translated">这是现代工程师在 <strong>Python</strong> 编程中一个<em>非常重要</em>的核心概念。</p>\n'
+                '  <p>Good systems turn fragile prose into <em>verified code</em> and automated checks.</p>\n'
+                '  <p class="translated">优秀的系统会把脆弱的散文规则变成<em>经过验证的代码</em>和自动化检查。</p>\n'
+                '  <pre><code>def verify_epub(path: str) -> bool:\n    return path.endswith(".epub")</code></pre>\n'
+                '  <p><img src="../Images/fig1.png" alt="流水线架构示意图"/></p>\n'
+                '</body></html>\n',
+                encoding="utf-8",
+            )
+            ch2 = work / "_translated" / "OEBPS" / "Text" / "ch02.xhtml"
+            ch2.write_text(
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">\n'
+                '<head><title>第二章：实证消融</title><link rel="stylesheet" type="text/css" href="../Styles/main.css"/></head>\n'
+                '<body>\n'
+                '  <h1>Chapter 2: Empirical Ablation</h1>\n'
+                '  <h1 class="translated">第二章：实证消融</h1>\n'
+                '  <p>In the second chapter, we measure whether extra instructions actually improve outcomes.</p>\n'
+                '  <p class="translated">在第二章中，我们实际测量额外的指令是否真的能提升最终输出效果。</p>\n'
+                '  <p>When a rule can be checked by a compiler or linter, prose only wastes context tokens.</p>\n'
+                '  <p class="translated">当一条规则能用编译器或校验器检查时，纯文字说明只会白白浪费上下文。</p>\n'
+                '  <p><a href="ch01.xhtml#top">Return to Chapter 1</a></p>\n'
+                '  <p class="translated"><a href="ch01.xhtml#top">返回第一章</a></p>\n'
+                '</body></html>\n',
+                encoding="utf-8",
+            )
+            ncx = work / "_translated" / "OEBPS" / "toc.ncx"
+            ncx.write_text(
+                (work / "OEBPS" / "toc.ncx")
+                .read_text(encoding="utf-8")
+                .replace("Chapter 1: Executable Rules", "第一章：可执行规则")
+                .replace("Chapter 2: Empirical Ablation", "第二章：实证消融")
+                .replace("Sample Book", "测试书名"),
+                encoding="utf-8",
+            )
+            nav = work / "_translated" / "OEBPS" / "toc.xhtml"
+            nav.write_text(
+                (work / "OEBPS" / "toc.xhtml")
+                .read_text(encoding="utf-8")
+                .replace('lang="en"', 'lang="zh-CN"')
+                .replace('xml:lang="en"', 'xml:lang="zh-CN"')
+                .replace("Table of Contents", "目录")
+                .replace("Chapter 1: Executable Rules", "第一章：可执行规则")
+                .replace("Chapter 2: Empirical Ablation", "第二章：实证消融"),
+                encoding="utf-8",
+            )
+            update_opf_metadata(
+                opf_src=work / "OEBPS" / "content.opf",
+                opf_dst=work / "_translated" / "OEBPS" / "content.opf",
+                target_lang="zh-CN",
+                mode=OutputMode.BILINGUAL,
+                translated_title="测试书名",
+                translated_description="中文简介。",
+            )
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli_main(
+                    [
+                        "--repo-root",
+                        str(root),
+                        "package",
+                        str(src),
+                        "--work-dir",
+                        str(work),
+                        "--lang",
+                        "zh-CN",
+                        "--mode",
+                        "both",
+                    ]
+                )
+
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(rc, 0, payload)
+            self.assertTrue(payload["ok"], payload)
+            self.assertEqual([o["mode"] for o in payload["outputs"]], ["bilingual", "pure"])
+
+            bi_path = Path(payload["outputs"][0]["output_path"])
+            pure_path = Path(payload["outputs"][1]["output_path"])
+            self.assertTrue(bi_path.is_file())
+            self.assertTrue(pure_path.is_file())
+
+            with zipfile.ZipFile(pure_path, "r") as zf:
+                pure_ch1 = zf.read("OEBPS/Text/ch01.xhtml").decode("utf-8")
+                pure_opf = zf.read("OEBPS/content.opf").decode("utf-8")
+                pure_css = zf.read("OEBPS/Styles/main.css").decode("utf-8")
+
+            self.assertNotIn("modern engineers", pure_ch1)
+            self.assertIn("这是现代工程师在", pure_ch1)
+            self.assertNotIn('class="translated"', pure_ch1)
+            self.assertIn('id="top"', pure_ch1)
+            self.assertIn('id="p1"', pure_ch1)
+            self.assertIn('class="noindent"', pure_ch1)
+            self.assertIn('id="page1"', pure_ch1)
+            self.assertIn("测试书名（中译版）", pure_opf)
+            self.assertNotIn("-zh-bilingual", pure_opf)
+            self.assertIn("margin-bottom: 0.6em", pure_css)
 
 
 if __name__ == "__main__":

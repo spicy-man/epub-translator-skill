@@ -374,7 +374,7 @@ def build_cjk_typography_css(css_text: str, lang_spec: LanguageSpec) -> str:
     if body_sels:
         lines.append(
             f"{', '.join(body_sels)} {{ line-height: 1.6; text-indent: 2em; "
-            "margin-bottom: 0.55em; text-align: justify; orphans: 2; widows: 2; }"
+            "margin-bottom: 0.6em; text-align: justify; orphans: 2; widows: 2; }"
         )
         lines.append(
             f"{', '.join(small_sels)} {{ font-size: 1em; font-variant: normal; "

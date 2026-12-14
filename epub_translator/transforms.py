@@ -11,7 +11,15 @@ import zipfile
 from pathlib import Path
 from typing import List, Optional
 
-from .epub_io import DC_NS, OPF_NS, join_epub_path, locate_opf, rewrite_scoped_layout_css
+from .epub_io import (
+    DC_NS,
+    OPF_NS,
+    join_epub_path,
+    locate_opf,
+    parse_xml_file,
+    read_xml_text,
+    rewrite_scoped_layout_css,
+)
 from .naming import build_output_path, normalize_language
 from .types import EpubError, LanguageSpec, OutputMode
 from .typography import apply_cjk_typography_css, build_cjk_typography_css, is_chinese_lang
@@ -20,6 +28,10 @@ BILINGUAL_CSS_RULE = (
     "\n/* Bilingual translation styles */\n"
     ".translated { color: #555555; font-size: 0.95em; margin-top: 0.2em; }\n"
 )
+
+XHTML_NS = "http://www.w3.org/1999/xhtml"
+EPUB_NS = "http://www.idpf.org/2007/ops"
+_DOCTYPE_RE = re.compile(r"<!DOCTYPE\b[^>]*>", re.IGNORECASE)
 
 _FORBIDDEN_EXTENSIONS = {".py", ".txt", ".md", ".log"}
 _FORBIDDEN_DIR_PREFIXES = ("_", ".")
@@ -281,6 +293,152 @@ def _inject_cjk_typography_css(
             xhtml.write_text(text.replace("</head>", link_tag, 1), encoding="utf-8")
 
 
+def _has_translated_class(elem: ET.Element) -> bool:
+    return "translated" in elem.attrib.get("class", "").split()
+
+
+def _strip_translated_class(elem: ET.Element) -> None:
+    classes = [c for c in elem.attrib.get("class", "").split() if c != "translated"]
+    if classes:
+        elem.attrib["class"] = " ".join(classes)
+    else:
+        elem.attrib.pop("class", None)
+
+
+def _derive_pure_children(parent: ET.Element) -> bool:
+    changed = False
+    children = list(parent)
+    i = 0
+    while i < len(children):
+        child = children[i]
+        if (
+            i + 1 < len(children)
+            and _has_translated_class(children[i + 1])
+            and not _has_translated_class(child)
+        ):
+            orig = child
+            trans = children[i + 1]
+
+            if "id" in orig.attrib and "id" not in trans.attrib:
+                trans.attrib["id"] = orig.attrib["id"]
+
+            epub_type_key = f"{{{EPUB_NS}}}type"
+            if epub_type_key in orig.attrib and epub_type_key not in trans.attrib:
+                trans.attrib[epub_type_key] = orig.attrib[epub_type_key]
+
+            orig_classes = [c for c in orig.attrib.get("class", "").split() if c != "translated"]
+            trans_classes = [c for c in trans.attrib.get("class", "").split() if c != "translated"]
+            if orig_classes and not trans_classes:
+                trans.attrib["class"] = " ".join(orig_classes)
+            elif trans_classes:
+                trans.attrib["class"] = " ".join(trans_classes)
+            else:
+                trans.attrib.pop("class", None)
+
+            trans_ids = {e.attrib["id"] for e in trans.iter() if e.attrib.get("id")}
+            missing_desc_ids: List[str] = []
+            for desc in orig.iter():
+                if desc is orig:
+                    continue
+                did = desc.attrib.get("id")
+                if did and did not in trans_ids and did not in missing_desc_ids:
+                    missing_desc_ids.append(did)
+            if missing_desc_ids:
+                a_tag = f"{{{XHTML_NS}}}a" if trans.tag.startswith(f"{{{XHTML_NS}}}") else "a"
+                leading_text = trans.text
+                trans.text = None
+                for idx, did in enumerate(missing_desc_ids):
+                    anchor = ET.Element(a_tag, {"id": did})
+                    if idx == len(missing_desc_ids) - 1:
+                        anchor.tail = leading_text
+                    trans.insert(idx, anchor)
+
+            parent.remove(orig)
+            changed = True
+            i += 2
+            continue
+
+        if _has_translated_class(child):
+            _strip_translated_class(child)
+            changed = True
+        if _derive_pure_children(child):
+            changed = True
+        i += 1
+    return changed
+
+
+def derive_pure_xhtml_from_bilingual(xhtml_path: Path) -> bool:
+    """Strip original-language blocks paired with .translated siblings, preserving ids and classes."""
+    raw_text = read_xml_text(xhtml_path)
+    root = parse_xml_file(xhtml_path)
+    if not _derive_pure_children(root):
+        return False
+
+    if root.tag.startswith(f"{{{XHTML_NS}}}"):
+        ET.register_namespace("", XHTML_NS)
+    ET.register_namespace("epub", EPUB_NS)
+    serialized = ET.tostring(root, encoding="utf-8", xml_declaration=True).decode("utf-8")
+
+    doctype_match = _DOCTYPE_RE.search(raw_text[:512])
+    if doctype_match and "<!DOCTYPE" not in serialized[:512]:
+        decl_end = serialized.find("?>")
+        if decl_end != -1:
+            serialized = (
+                serialized[: decl_end + 2]
+                + "\n"
+                + doctype_match.group(0)
+                + "\n"
+                + serialized[decl_end + 2 :].lstrip("\r\n")
+            )
+
+    xhtml_path.write_bytes(serialized.encode("utf-8"))
+    return True
+
+
+def _derive_pure_staging_from_bilingual(
+    staging_dir: Path,
+    opf_rel: str,
+    content_dir: str,
+    lang_spec: LanguageSpec,
+) -> None:
+    opf_path = staging_dir / opf_rel
+    _register_opf_namespaces()
+    tree = ET.parse(opf_path)
+    root = tree.getroot()
+
+    bilingual_suffix = f"（{lang_spec.bilingual_edition_label}）"
+    pure_suffix = f"（{lang_spec.pure_edition_label}）"
+    opf_changed = False
+
+    titles = [e for e in root.iter(f"{{{DC_NS}}}title")]
+    if titles and titles[0].text and titles[0].text.endswith(bilingual_suffix):
+        titles[0].text = titles[0].text[: -len(bilingual_suffix)] + pure_suffix
+        opf_changed = True
+
+    bilingual_id_suffix = f"-{lang_spec.short_code}-bilingual"
+    pure_id_suffix = f"-{lang_spec.short_code}"
+    for ident in root.iter(f"{{{DC_NS}}}identifier"):
+        val = (ident.text or "").strip()
+        if val.endswith(bilingual_id_suffix):
+            ident.text = val[: -len(bilingual_id_suffix)] + pure_id_suffix
+            opf_changed = True
+
+    if opf_changed:
+        opf_path.write_bytes(ET.tostring(root, encoding="utf-8", xml_declaration=True))
+
+    for elem in root.iter():
+        if elem.tag.split("}", 1)[-1] != "item":
+            continue
+        if elem.attrib.get("media-type", "") != "application/xhtml+xml":
+            continue
+        if "nav" in elem.attrib.get("properties", "").split():
+            continue
+        rel = join_epub_path(content_dir, elem.attrib.get("href", ""))
+        xhtml_path = staging_dir / rel
+        if xhtml_path.is_file():
+            derive_pure_xhtml_from_bilingual(xhtml_path)
+
+
 def package_epub(
     work_dir: Path,
     source_path: Path,
@@ -291,6 +449,7 @@ def package_epub(
     optimize_layout: bool = False,
     overwrite: bool = True,
     cjk_typography: bool = True,
+    derive_from_bilingual: bool = False,
 ) -> Path:
     """Build clean _staging/, overlay _translated/, inject CSS/layout fixes, and ZIP as valid ePub."""
     work_root = work_dir.resolve()
@@ -344,6 +503,9 @@ def package_epub(
             dst = staging_dir / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
+
+    if mode == OutputMode.PURE and derive_from_bilingual:
+        _derive_pure_staging_from_bilingual(staging_dir, opf_rel, content_dir, lang_spec)
 
     if mode == OutputMode.BILINGUAL:
         _inject_bilingual_css(staging_dir, opf_rel, content_dir)
