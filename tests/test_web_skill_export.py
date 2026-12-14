@@ -29,6 +29,8 @@ class TestWebSkillExport(unittest.TestCase):
             match = re.search(r"^name:\s*([a-z0-9-]+)\s*$", skill_md, flags=re.MULTILINE)
             self.assertIsNotNone(match, "SKILL.md must declare a kebab-case name")
             self.assertEqual(match.group(1), SKILL_NAME)
+            self.assertIn("--work-dir <work_dir>", skill_md)
+            self.assertIn("main agent", skill_md.lower())
 
             exported_files = sorted(
                 p.relative_to(skill_dir).as_posix() for p in skill_dir.rglob("*") if p.is_file()
